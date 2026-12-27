@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="assets/pipecraft-logo.svg" alt="PipeCraft logo" width="88" height="88">
+</p>
+
 # PipeCraft
 
 **Zero-Trust Visual Data Integration Studio & Cryptographically Verified Batch Execution Platform**
