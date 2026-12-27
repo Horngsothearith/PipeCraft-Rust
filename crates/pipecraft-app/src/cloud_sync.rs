@@ -423,15 +423,17 @@ pub fn build_client(
             .map_err(|e| format!("Could not read CA certificate: {e}"))?;
         let cert = reqwest::Certificate::from_pem(&pem)
             .map_err(|e| format!("Invalid CA certificate PEM: {e}"))?;
+        builder = builder.tls_built_in_root_certs(false);
         builder = builder.add_root_certificate(cert);
     } else if base_url.starts_with("https://") && is_loopback {
-        if let Some(pem) = load_local_compose_ca(workspace, compose_file) {
+        if let Some(pem) = load_local_compose_ca(workspace, &base_url, compose_file) {
             let cert = reqwest::Certificate::from_pem(&pem)
                 .map_err(|e| format!("Invalid local Docker CA certificate: {e}"))?;
+            builder = builder.tls_built_in_root_certs(false);
             builder = builder.add_root_certificate(cert);
         } else {
             return Err(
-                "No CA certificate provided and could not read /control/ca.pem from local Docker Compose. Specify a CA cert PEM path under TLS settings."
+                "No CA certificate provided and could not read /control/ca.pem from local Docker Compose. Specify a CA cert PEM path under TLS & Docker Compose."
                     .into(),
             );
         }

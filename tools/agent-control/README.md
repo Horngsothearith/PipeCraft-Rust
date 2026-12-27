@@ -112,6 +112,18 @@ Administrators (role permission `logging:manage`) can open **Database logging** 
 
 When running `control` and `console` in Docker, set `PIPECRAFT_LOCALHOST_HOST=host.docker.internal` (configured in `compose.yaml`) so `localhost` / `127.0.0.1` connects to a database server running on the Docker host.
 
+### Release update notifications
+
+Control Center checks for newer stable PipeCraft releases in the background (`hstpark/PipeCraft-Rust` on GitHub Releases by default) without blocking requests or relaxing browser CSP (`connect-src 'self'`). When a newer version is detected, it exposes `updates` on `GET /api/overview`, full release details and assets on `GET /api/updates` (and manual refresh via `POST /api/updates/check`), and shows a topbar pill, dismissible notification banner, sidebar version button, and Software Updates modal.
+
+Environment variables:
+
+- `PIPECRAFT_UPDATE_CHECK=0` (`0`, `false`, `off`, `no`) — disable update checks for air-gapped deployments.
+- `PIPECRAFT_UPDATE_URL=<url>` — override the release feed URL (`https://` or loopback `http://`).
+- `PIPECRAFT_UPDATE_REPO=<owner/repo>` — override the GitHub repository checked via `/releases/latest`.
+- `PIPECRAFT_UPDATE_INTERVAL_SECONDS=<300..86400>` — cache TTL between background checks (default `21600` / 6 hours).
+- `PIPECRAFT_UPDATE_CA_FILE=<path>` — custom CA certificate bundle for internal HTTPS update mirrors.
+
 ## Tests
 
 ```text

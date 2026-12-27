@@ -34,7 +34,7 @@ WORKDIR /app
 COPY tools/agent-control/requirements-postgres.txt ./
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements-postgres.txt && \
     install -d -m 0700 -o 10001 -g 10001 /control
-COPY tools/agent-control/control.py tools/agent-control/control_center.py tools/agent-control/log_store.py ./
+COPY tools/agent-control/control.py tools/agent-control/control_center.py tools/agent-control/log_store.py tools/agent-control/update_check.py ./
 COPY tools/agent-control/ui/ ./ui/
 USER 10001:10001
 

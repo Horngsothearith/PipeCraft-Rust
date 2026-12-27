@@ -8,6 +8,8 @@ mod git_dialog;
 mod publish;
 mod publish_dialog;
 mod theme;
+mod update_dialog;
+mod updater;
 
 use account_dialog::{AccountDialogEvent, AccountDialogState, StudioAccessMode};
 use ahash::AHashSet;
@@ -199,6 +201,8 @@ struct PipeCraftApp {
     publish_dialog: PublishDialogState,
     account_dialog: AccountDialogState,
     did_auto_restore: bool,
+    update_dialog: update_dialog::UpdateDialogState,
+    did_auto_check_updates: bool,
 
     show_finder: bool,
     finder_query: String,
@@ -254,6 +258,7 @@ impl PipeCraftApp {
         let saved_connections = workspace.list_connections().unwrap_or_default();
         let is_git_repo = git::is_repository(&workspace.root);
         let account_dialog = AccountDialogState::new(&workspace);
+        let update_dialog = update_dialog::UpdateDialogState::new(&workspace);
         Self {
             workspace: Arc::new(workspace),
             dark_mode,
@@ -308,6 +313,8 @@ impl PipeCraftApp {
             publish_dialog: PublishDialogState::default(),
             account_dialog,
             did_auto_restore: false,
+            update_dialog,
+            did_auto_check_updates: false,
             show_finder: false,
             finder_query: String::new(),
             finder_family: "All families".into(),
@@ -1928,8 +1935,19 @@ impl PipeCraftApp {
                 }
             }
         }
+        if acct_event.open_update_dialog {
+            self.update_dialog.open_dialog(
+                ctx,
+                &self.workspace,
+                self.account_dialog.session.clone(),
+            );
+        }
         if let Some((msg, is_err)) = acct_event.toast {
             self.notify(&msg, is_err);
+        }
+        if let Some(sess) = self.account_dialog.session.clone() {
+            self.update_dialog
+                .retry_via_console_if_needed(ctx, &self.workspace, sess);
         }
     }
 }
@@ -1979,6 +1997,24 @@ impl PipeCraftApp {
             self.did_auto_restore = true;
             self.account_dialog.try_auto_restore(ctx, &self.workspace);
         }
+        if !self.did_auto_check_updates {
+            self.did_auto_check_updates = true;
+            self.update_dialog.start_startup_check(
+                ctx,
+                &self.workspace,
+                self.account_dialog.session.clone(),
+            );
+        }
+        let upd_evt = self.update_dialog.poll_events(&self.workspace);
+        if let Some((msg, is_err)) = upd_evt.toast {
+            self.notify(&msg, is_err);
+        }
+        if upd_evt.request_close_app {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.update_dialog.is_working() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         let pending_acct = self.account_dialog.poll_events(&self.workspace);
         self.apply_account_event(ctx, pending_acct);
         if self.account_dialog.is_working() {
@@ -1991,8 +2027,22 @@ impl PipeCraftApp {
                 self.last_window_title = title.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
-            let gate_evt = self.account_dialog.show_login_gate(ctx, &self.workspace, &pal);
+            let gate_evt = self.account_dialog.show_login_gate(
+                ctx,
+                &self.workspace,
+                self.update_dialog.has_available_update(),
+                &pal,
+            );
             self.apply_account_event(ctx, gate_evt);
+            let modal_evt = self
+                .update_dialog
+                .show(ctx, &self.workspace, None, false, &pal);
+            if let Some((msg, is_err)) = modal_evt.toast {
+                self.notify(&msg, is_err);
+            }
+            if modal_evt.request_close_app {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             return;
         }
         self.poll_run(ctx);
@@ -2139,6 +2189,34 @@ impl PipeCraftApp {
                             .clicked()
                         {
                             toggle_theme_now = true;
+                        }
+
+                        if let Some(ver) = self.update_dialog.has_available_update() {
+                            let ver_owned = ver.to_string();
+                            let upd_lbl = format!("↑ Update v{ver_owned}");
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(upd_lbl)
+                                            .color(pal.sky_text)
+                                            .size(12.5)
+                                            .strong(),
+                                    )
+                                    .fill(pal.sky)
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .on_hover_text(format!(
+                                    "PipeCraft Studio v{ver_owned} is available · Click to view release notes and update"
+                                ))
+                                .clicked()
+                            {
+                                self.update_dialog.open_dialog(
+                                    ctx,
+                                    &self.workspace,
+                                    self.account_dialog.session.clone(),
+                                );
+                            }
                         }
 
                         let (div2, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), Sense::hover());
@@ -2367,6 +2445,33 @@ impl PipeCraftApp {
                         {
                             self.show_folders = true;
                         }
+                        ui.separator();
+                        let (ver_lbl, ver_color, ver_tip) = match self
+                            .update_dialog
+                            .has_available_update()
+                        {
+                            Some(ver) => (
+                                format!("Update v{ver}"),
+                                pal.accent,
+                                format!("PipeCraft Studio v{ver} is available · Click to update"),
+                            ),
+                            None => (
+                                format!("v{}", updater::CURRENT_VERSION),
+                                pal.muted,
+                                "Check for PipeCraft Studio updates".to_string(),
+                            ),
+                        };
+                        if ui
+                            .add(pal.ghost_button(&ver_lbl, ver_color))
+                            .on_hover_text(ver_tip)
+                            .clicked()
+                        {
+                            self.update_dialog.open_dialog(
+                                ctx,
+                                &self.workspace,
+                                self.account_dialog.session.clone(),
+                            );
+                        }
                     });
                 });
             });
@@ -2499,6 +2604,19 @@ impl PipeCraftApp {
             .account_dialog
             .show(ctx, &self.workspace, self.dark_mode, &pal);
         self.apply_account_event(ctx, acct_event);
+        let upd_modal_evt = self.update_dialog.show(
+            ctx,
+            &self.workspace,
+            self.account_dialog.session.clone(),
+            self.dirty,
+            &pal,
+        );
+        if let Some((msg, is_err)) = upd_modal_evt.toast {
+            self.notify(&msg, is_err);
+        }
+        if upd_modal_evt.request_close_app {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.draw_finder_modal(ctx, &pal);
         self.draw_context_modal(ctx, &pal);
         self.draw_open_project_modal(ctx, &pal);
@@ -7163,6 +7281,7 @@ mod layout_tests {
         let ws = Workspace::open(&tmp.0).expect("open temp workspace");
         let mut app = PipeCraftApp::new(ws, false);
         app.did_auto_restore = true;
+        app.did_auto_check_updates = true;
         app.account_dialog.enter_guest_mode();
         let ctx = egui::Context::default();
         theme::apply_studio_visuals(&ctx, false);
@@ -7343,6 +7462,44 @@ mod layout_tests {
                     "inspector grew past min width for sel={sel}: {right_w}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn update_modal_and_badge_do_not_overflow_sidebars() {
+        let (_tmp, mut app, ctx) = new_test_app("update-modal");
+        let release = updater::ReleaseInfo {
+            tag_name: "v0.2.0".into(),
+            version: "0.2.0".into(),
+            name: "PipeCraft Studio & Agent v0.2.0".into(),
+            notes: "## Highlights\n- Automatic update notifications\n- Faster previews".into(),
+            html_url: "https://github.com/hstpark/PipeCraft-Rust/releases/tag/v0.2.0".into(),
+            published_at: Some("2026-12-28T00:00:00Z".into()),
+            installer_asset: Some(updater::ReleaseAsset {
+                name: "PipeCraft-Studio-Setup-0.2.0-x64.exe".into(),
+                size: 5_242_880,
+                download_url: "https://github.com/hstpark/PipeCraft-Rust/releases/download/v0.2.0/PipeCraft-Studio-Setup-0.2.0-x64.exe".into(),
+                sha256: Some("a".repeat(64)),
+            }),
+            checksums_asset: None,
+            all_assets: Vec::new(),
+        };
+        app.update_dialog.seed_available_update_for_test(release);
+        app.update_dialog.open = true;
+        assert_eq!(app.update_dialog.has_available_update(), Some("0.2.0"));
+        assert!(app.update_dialog.open);
+        for _ in 0..6 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            let right_w = panel_width(&ctx, "inspector");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar grew unexpectedly with update modal: {left_w}"
+            );
+            assert!(
+                left_w + right_w <= 582.0,
+                "combined sidebar widths grew unexpectedly with update modal: left={left_w}, right={right_w}"
+            );
         }
     }
 }

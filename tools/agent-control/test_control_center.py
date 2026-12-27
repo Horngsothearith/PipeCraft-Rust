@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import control
 import control_center
@@ -930,6 +931,78 @@ class ControlCenterTests(unittest.TestCase):
         alice_tok2 = {"Authorization": f"Bearer {json.loads(raw)['access_token']}"}
         self.assertEqual(self.raw_request("POST", "/api/auth/logout", {}, headers=alice_tok2)[0], 200)
         self.assertEqual(self.raw_request("GET", "/api/auth/me", headers=alice_tok2)[0], 401)
+
+    def test_password_policy_metadata_and_production_minimum(self):
+        # Default (non-production) mode reports minimum 8 everywhere and enforces it.
+        status, _, raw = self.raw_request("GET", "/api/auth/session")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["password_min_length"], 8)
+
+        status, hdrs, raw = self.raw_request("POST", "/api/auth/login", {"token": ADMIN_TOKEN})
+        self.assertEqual(status, 200, raw)
+        login_body = json.loads(raw)
+        self.assertEqual(login_body["password_min_length"], 8)
+        op = {
+            "Cookie": hdrs["Set-Cookie"].split(";", 1)[0],
+            "X-PipeCraft-CSRF": login_body["csrf_token"],
+        }
+
+        for endpoint in ("/api/auth/session", "/api/auth/me", "/api/users"):
+            status, _, raw = self.raw_request("GET", endpoint, headers=op)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)["password_min_length"], 8)
+
+        status, _, raw = self.raw_request(
+            "POST", "/api/users",
+            {"username": "dev_short", "role_id": "developer", "password": "a" * 7},
+            headers=op,
+        )
+        self.assertEqual(status, 400, raw)
+        self.assertEqual(json.loads(raw), {"error": "invalid_password", "password_min_length": 8})
+
+        status, _, raw = self.raw_request(
+            "POST", "/api/users",
+            {"username": "dev_eight", "role_id": "developer", "password": "a" * 8},
+            headers=op,
+        )
+        self.assertEqual(status, 200, raw)
+
+        # Production mode reports minimum 14 everywhere and enforces it on create and reset.
+        with mock.patch.dict(os.environ, {"PIPECRAFT_PRODUCTION": "1"}):
+            for endpoint in ("/api/auth/session", "/api/auth/me", "/api/users"):
+                status, _, raw = self.raw_request("GET", endpoint, headers=op)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(json.loads(raw)["password_min_length"], 14)
+
+            status, _, raw = self.raw_request(
+                "POST", "/api/users",
+                {"username": "prod_short", "role_id": "developer", "password": "b" * 13},
+                headers=op,
+            )
+            self.assertEqual(status, 400, raw)
+            self.assertEqual(json.loads(raw), {"error": "invalid_password", "password_min_length": 14})
+
+            status, _, raw = self.raw_request(
+                "POST", "/api/users",
+                {"username": "prod_ok", "role_id": "developer", "password": "b" * 14},
+                headers=op,
+            )
+            self.assertEqual(status, 200, raw)
+
+            status, _, raw = self.raw_request(
+                "POST", "/api/users/prod_ok/password",
+                {"password": "c" * 13},
+                headers=op,
+            )
+            self.assertEqual(status, 400, raw)
+            self.assertEqual(json.loads(raw), {"error": "invalid_password", "password_min_length": 14})
+
+            status, _, raw = self.raw_request(
+                "POST", "/api/users/prod_ok/password",
+                {"password": "c" * 14},
+                headers=op,
+            )
+            self.assertEqual(status, 200, raw)
 
     def test_studio_config_sync_shared_personal_merge_and_secret_rejection(self):
         op = self.login()

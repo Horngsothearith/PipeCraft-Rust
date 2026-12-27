@@ -67,7 +67,7 @@ DEFAULT_LOG_CONFIG = {
     "log_read_polls": False,
 }
 
-POLLING_CONSOLE_PATHS = frozenset({"/api/overview", "/api/auth/session", "/api/logs"})
+POLLING_CONSOLE_PATHS = frozenset({"/api/overview", "/api/auth/session", "/api/logs", "/api/updates"})
 
 ACTION_CATEGORY_MAP = {
     # Auth
@@ -124,6 +124,8 @@ ACTION_CATEGORY_MAP = {
     "log_config_tested": "logging",
     "log_db_migrated": "logging",
     "logs_purged": "logging",
+    # System / updates
+    "update_check": "system",
 }
 
 LOG_COLUMNS = (
