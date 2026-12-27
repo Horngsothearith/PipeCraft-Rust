@@ -2001,7 +2001,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pipecraft-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "pipecraft-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "eframe",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "pipecraft-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "libc",

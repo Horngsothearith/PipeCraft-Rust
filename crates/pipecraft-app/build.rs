@@ -40,7 +40,7 @@ fn main() {
     }
     let icon_rc_path = icon_path.to_string_lossy().replace('\\', "/");
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_string());
     let (major, minor, patch, build) = parse_version_tuple(&version);
     let ver_escaped = escape_rc_string(&version);
 

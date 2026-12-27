@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - Python 3.11+ includes tomllib
     tomllib = None
 
 
-DEFAULT_VERSION = "0.1.0"
+DEFAULT_VERSION = "0.2.0"
 DEFAULT_REPO = "hstpark/PipeCraft-Rust"
 DEFAULT_INTERVAL_SECONDS = 21600  # 6 hours
 MIN_INTERVAL_SECONDS = 300
