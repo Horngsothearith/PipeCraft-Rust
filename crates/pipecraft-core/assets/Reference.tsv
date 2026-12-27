@@ -1,0 +1,571 @@
+tAccessBulkExec	Databases
+tAccessClose	Databases
+tAccessCommit	Databases
+tAccessConnection	Databases|ELT
+tAccessInput	Databases
+tAccessOutput	Databases
+tAccessOutputBulk	Databases
+tAccessOutputBulkExec	Databases
+tAccessRollback	Databases
+tAccessRow	Databases
+tAddCRCRow	Data Quality
+tAddLocationFromIP	Misc
+tAdvancedFileOutputXML	File|XML
+tAdvancedHash	Technical
+tAdvancedXMLMapHash	Technical
+tAggregateIn	Technical
+tAggregateOut	Technical
+tAggregateRow	Processing
+tAggregateSortedRow	Processing
+tAmazonAuroraClose	Databases|Cloud
+tAmazonAuroraCommit	Databases|Cloud
+tAmazonAuroraConnection	Databases|Cloud
+tAmazonAuroraInput	Databases|Cloud
+tAmazonAuroraOutput	Databases|Cloud
+tAmazonAuroraRollback	Databases|Cloud
+tAmazonAuroraRow	Databases|Cloud
+tAmazonEMRListInstances	Cloud
+tAmazonEMRManage	Cloud
+tAmazonEMRResize	Cloud
+tAmazonMysqlClose	Databases|Cloud
+tAmazonMysqlCommit	Databases|Cloud
+tAmazonMysqlConnection	Databases|Cloud
+tAmazonMysqlInput	Databases|Cloud
+tAmazonMysqlOutput	Databases|Cloud
+tAmazonMysqlRollback	Databases|Cloud
+tAmazonMysqlRow	Databases|Cloud
+tAmazonOracleClose	Databases|Cloud
+tAmazonOracleCommit	Databases|Cloud
+tAmazonOracleConnection	Databases|Cloud
+tAmazonOracleInput	Databases|Cloud
+tAmazonOracleOutput	Databases|Cloud
+tAmazonOracleRollback	Databases|Cloud
+tAmazonOracleRow	Databases|Cloud
+tAmazonRedshiftManage	Databases|Cloud
+tApacheLogInput	File
+tArray	Technical
+tArrayIn	Technical
+tAS400Close	Databases
+tAS400Commit	Databases
+tAS400Connection	Databases|ELT
+tAS400Input	Databases
+tAS400LastInsertId	Databases
+tAS400Output	Databases
+tAS400Rollback	Databases
+tAS400Row	Databases
+tAssert	Logs Errors
+tAssertCatcher	Logs Errors
+tAzureSynapseBulkExec	Databases|Cloud
+tAzureSynapseClose	Databases|Cloud
+tAzureSynapseCommit	Databases|Cloud
+tAzureSynapseConnection	Databases|Cloud
+tAzureSynapseInput	Databases|Cloud
+tAzureSynapseOutput	Databases|Cloud
+tAzureSynapseRollback	Databases|Cloud
+tAzureSynapseRow	Databases|Cloud
+tBarChart	Business Intelligence
+tBigQueryBulkExec	Big Data
+tBigQueryInput	Big Data
+tBigQueryOutput	Big Data
+tBigQueryOutputBulk	Big Data
+tBigQuerySQLRow	Big Data
+tBonitaDeploy	Business
+tBonitaInstantiateProcess	Business
+tBoxConnection	Cloud
+tBoxCopy	Cloud
+tBoxDelete	Cloud
+tBoxGet	Cloud
+tBoxList	Cloud
+tBoxPut	Cloud
+tBufferInput	Misc
+tBufferOutput	Misc
+tChangeFileEncoding	File|Data Quality
+tChronometerStart	Logs Errors
+tChronometerStop	Logs Errors
+tCloudStart	Cloud
+tCloudStop	Cloud
+tCombinedSQLAggregate	ELT
+tCombinedSQLFilter	ELT
+tCombinedSQLInput	ELT
+tCombinedSQLOutput	ELT
+tContextDump	Misc
+tContextLoad	Misc
+tConvertType	Processing
+tCreateTable	Databases
+tCreateTemporaryFile	File
+tDB2BulkExec	Databases
+tDB2Close	Databases
+tDB2Commit	Databases
+tDB2Connection	Databases|ELT
+tDB2Input	Databases
+tDB2Output	Databases
+tDB2Rollback	Databases
+tDB2Row	Databases
+tDB2SCD	Databases|Business Intelligence
+tDB2SCDELT	Databases|Business Intelligence
+tDB2SP	Databases
+tDenormalize	Processing
+tDenormalizeOut	Technical
+tDenormalizeSortedRow	Processing
+tDie	Logs Errors
+tDotNETInstantiate	DotNET
+tDotNETRow	DotNET
+tDropboxConnection	Cloud
+tDropboxDelete	Cloud
+tDropboxGet	Cloud
+tDropboxList	Cloud
+tDropboxPut	Cloud
+tDTDValidator	XML
+tDummyRow	Technical
+tEDIFACTtoXML	XML|Unstructured
+tELTGreenplumInput	ELT
+tELTGreenplumMap	ELT
+tELTGreenplumOutput	ELT
+tELTInput	ELT
+tELTMap	ELT
+tELTMSSqlInput	ELT
+tELTMSSqlMap	ELT
+tELTMSSqlOutput	ELT
+tELTMysqlInput	ELT
+tELTMysqlMap	ELT
+tELTMysqlOutput	ELT
+tELTNetezzaInput	ELT
+tELTNetezzaMap	ELT
+tELTNetezzaOutput	ELT
+tELTNode	ELT
+tELTOracleInput	ELT
+tELTOracleMap	ELT
+tELTOracleOutput	ELT
+tELTOutput	ELT
+tELTPostgresqlInput	ELT
+tELTPostgresqlMap	ELT
+tELTPostgresqlOutput	ELT
+tELTSybaseInput	ELT
+tELTSybaseMap	ELT
+tELTSybaseOutput	ELT
+tELTTeradataInput	ELT
+tELTTeradataMap	ELT
+tELTTeradataOutput	ELT
+tELTVerticaInput	ELT
+tELTVerticaMap	ELT
+tELTVerticaOutput	ELT
+tExasolBulkExec	Databases
+tExasolClose	Databases
+tExasolCommit	Databases
+tExasolConnection	Databases|ELT
+tExasolInput	Databases
+tExasolOutput	Databases
+tExasolRollback	Databases
+tExasolRow	Databases
+tExternalSortOutput	File
+tExternalSortRow	Processing
+tExtractDelimitedFields	Processing
+tExtractJSONFields	Processing
+tExtractPositionalFields	Processing
+tExtractRegexFields	Processing|Data Quality
+tExtractXMLField	XML|Processing
+tFileArchive	File
+tFileCompare	File
+tFileCopy	File
+tFileDelete	File
+tFileExist	File
+tFileFetch	Internet
+tFileInputARFF	File
+tFileInputDelimited	File
+tFileInputExcel	File
+tFileInputFullRow	File
+tFileInputJSON	File|Internet
+tFileInputLDIF	File
+tFileInputMail	File
+tFileInputMSDelimited	File
+tFileInputMSPositional	File
+tFileInputMSXML	File
+tFileInputPositional	File
+tFileInputProperties	File
+tFileInputRaw	File
+tFileInputRegex	File
+tFileInputXML	File|XML
+tFileList	File|Orchestration
+tFileOutputARFF	File
+tFileOutputDelimited	File
+tFileOutputExcel	File
+tFileOutputJSON	File
+tFileOutputLDIF	File
+tFileOutputMSDelimited	File
+tFileOutputMSPositional	File
+tFileOutputMSXML	File
+tFileOutputPositional	File
+tFileOutputProperties	File
+tFileOutputRaw	File
+tFileOutputShadow	Technical
+tFileOutputXML	File|XML
+tFileProperties	File
+tFileRowCount	File
+tFileTouch	File
+tFileUnarchive	File
+tFilterColumns	Processing
+tFilterRow	Processing
+tFirebirdClose	Databases
+tFirebirdCommit	Databases
+tFirebirdConnection	Databases|ELT
+tFirebirdInput	Databases
+tFirebirdOutput	Databases
+tFirebirdRollback	Databases
+tFirebirdRow	Databases
+tFixedFlowInput	Misc
+tFlowMeter	Logs Errors
+tFlowMeterCatcher	Logs Errors
+tFlowToIterate	Orchestration
+tForeach	Orchestration
+tFTPClose	Internet
+tFTPConnection	Internet
+tFTPDelete	Internet
+tFTPFileExist	Internet
+tFTPFileList	Internet
+tFTPFileProperties	Internet
+tFTPGet	Internet
+tFTPPut	Internet
+tFTPRename	Internet
+tFTPTruncate	Internet
+tFuzzyMatch	Data Quality
+tGoogleDataprocManage	Cloud
+tGPGDecrypt	File
+tGreenplumBulkExec	Databases
+tGreenplumClose	Databases
+tGreenplumCommit	Databases
+tGreenplumConnection	Databases|ELT
+tGreenplumGPLoad	Databases
+tGreenplumInput	Databases
+tGreenplumOutput	Databases
+tGreenplumOutputBulk	Databases
+tGreenplumOutputBulkExec	Databases
+tGreenplumRollback	Databases
+tGreenplumRow	Databases
+tGreenplumSCD	Databases|Business Intelligence
+tGroovy	Custom Code
+tGroovyFile	Custom Code
+tGSBucketCreate	Big Data|Cloud
+tGSBucketDelete	Big Data|Cloud
+tGSBucketExist	Big Data|Cloud
+tGSBucketList	Big Data|Cloud
+tGSClose	Big Data|Cloud
+tGSConnection	Big Data|Cloud
+tGSCopy	Big Data|Cloud
+tGSDelete	Big Data|Cloud
+tGSGet	Big Data|Cloud
+tGSList	Big Data|Cloud
+tGSPut	Big Data|Cloud
+tHadoopConfManager	Custom Code
+tHash	Technical
+tHashInput	Technical
+tHashOutput	Technical
+tHiveClose	Databases|Big Data
+tHiveConnection	Databases|ELT|Big Data
+tHiveIn	Databases|Big Data
+tHiveRow	Databases|Big Data
+tHSQLDbInput	Databases
+tHSQLDbOutput	Databases
+tHSQLDbRow	Databases
+tHttpRequest	Internet
+tInfiniteLoop	Orchestration
+tInformixBulkExec	Databases
+tInformixClose	Databases
+tInformixCommit	Databases
+tInformixConnection	Databases
+tInformixInput	Databases
+tInformixOutput	Databases
+tInformixOutputBulk	Databases
+tInformixOutputBulkExec	Databases
+tInformixRollback	Databases
+tInformixRow	Databases
+tInformixSCD	Databases|Business Intelligence
+tInformixSP	Databases
+tIntervalMatch	Data Quality
+tIterateToFlow	Orchestration
+tIterateToFlowOut	Technical
+tJasperOutput	Business Intelligence
+tJasperOutputExec	Business Intelligence
+tJava	Custom Code
+tJavaDBInput	Databases
+tJavaDBOutput	Databases
+tJavaDBRow	Databases
+tJavaFlex	Custom Code
+tJavaRow	Custom Code
+tJDBCColumnList	Databases
+tJDBCSCDELT	Databases|Business Intelligence
+tJDBCTableList	Databases
+tJMSInput	Internet
+tJMSOutput	Internet
+tJoin	Processing
+tLDAPAttributesInput	Business
+tLDAPClose	Business
+tLDAPConnection	Business
+tLDAPInput	Business
+tLDAPOutput	Business
+tLDAPRenameEntry	Business
+tLibraryLoad	Custom Code
+tLineChart	Business Intelligence
+tLogCatcher	Logs Errors
+tLogRow	Logs Errors
+tLoop	Orchestration
+tMap	Processing
+tMapIn	Technical
+tMapOut	Technical
+tMaxDBInput	Databases
+tMaxDBOutput	Databases
+tMaxDBRow	Databases
+tMemorizeRows	Misc
+tMicrosoftCrmInput	Business
+tMicrosoftCrmOutput	Business
+tMicrosoftMQInput	Internet
+tMicrosoftMQOutput	Internet
+tMomCommit	Internet
+tMomConnection	Internet
+tMomInput	Internet
+tMomInputIn	Technical
+tMomInputLoop	Technical
+tMomMessageIdList	Internet
+tMomOutput	Internet
+tMomRollback	Internet
+tMsgBox	Misc
+tMSSqlBulkExec	Databases
+tMSSqlClose	Databases
+tMSSqlColumnList	Databases
+tMSSqlCommit	Databases
+tMSSqlConnection	Databases|ELT
+tMSSqlInput	Databases
+tMSSqlLastInsertId	Databases
+tMSSqlOutput	Databases
+tMSSqlOutputBulk	Databases
+tMSSqlOutputBulkExec	Databases
+tMSSqlRollback	Databases
+tMSSqlRow	Databases
+tMSSqlSCD	Databases|Business Intelligence
+tMSSqlSP	Databases
+tMSSqlTableList	Databases
+tMysqlBulkExec	Databases
+tMysqlClose	Databases
+tMysqlColumnList	Databases
+tMysqlCommit	Databases
+tMysqlConnection	Databases|ELT
+tMysqlInput	Databases
+tMysqlLastInsertId	Databases
+tMysqlOutput	Databases
+tMysqlOutputBulk	Databases
+tMysqlOutputBulkExec	Databases
+tMysqlRollback	Databases
+tMysqlRow	Databases
+tMysqlSCD	Databases|Business Intelligence
+tMysqlSCDELT	Databases|Business Intelligence
+tMysqlSP	Databases
+tMysqlTableList	Databases
+tNamedPipeClose	File
+tNamedPipeOpen	File
+tNamedPipeOutput	File
+tNetezzaBulkExec	Databases
+tNetezzaClose	Databases
+tNetezzaCommit	Databases
+tNetezzaConnection	Databases|ELT
+tNetezzaInput	Databases
+tNetezzaNzLoad	Databases
+tNetezzaOutput	Databases
+tNetezzaRollback	Databases
+tNetezzaRow	Databases
+tNetezzaSCD	Databases|Business Intelligence
+tNormalize	Processing
+tOracleBulkExec	Databases
+tOracleClose	Databases
+tOracleCommit	Databases
+tOracleConnection	Databases|ELT
+tOracleInput	Databases
+tOracleOutput	Databases
+tOracleOutputBulk	Databases
+tOracleOutputBulkExec	Databases
+tOracleRollback	Databases
+tOracleRow	Databases
+tOracleSCD	Databases|Business Intelligence
+tOracleSCDELT	Databases|Business Intelligence
+tOracleSP	Databases
+tOracleTableList	Databases
+tParseRecordSet	Databases
+tPivotToColumnsDelimited	File
+tPOP	Internet
+tPostgresPlusBulkExec	Databases
+tPostgresPlusClose	Databases
+tPostgresPlusCommit	Databases
+tPostgresPlusConnection	Databases|ELT
+tPostgresPlusInput	Databases
+tPostgresPlusOutput	Databases
+tPostgresPlusOutputBulk	Databases
+tPostgresPlusOutputBulkExec	Databases
+tPostgresPlusRollback	Databases
+tPostgresPlusRow	Databases
+tPostgresPlusSCD	Databases|Business Intelligence
+tPostgresPlusSCDELT	Databases|Business Intelligence
+tPostgresqlBulkExec	Databases
+tPostgresqlClose	Databases
+tPostgresqlCommit	Databases
+tPostgresqlConnection	Databases|ELT
+tPostgresqlInput	Databases
+tPostgresqlOutput	Databases
+tPostgresqlOutputBulk	Databases
+tPostgresqlOutputBulkExec	Databases
+tPostgresqlRollback	Databases
+tPostgresqlRow	Databases
+tPostgresqlSCD	Databases|Business Intelligence
+tPostgresqlSCDELT	Databases|Business Intelligence
+tPostjob	Orchestration
+tPrejob	Orchestration
+tRedshiftBulkExec	Databases|Cloud
+tRedshiftClose	Databases|Cloud
+tRedshiftCommit	Databases|Cloud
+tRedshiftConnection	Databases|Cloud
+tRedshiftInput	Databases|Cloud
+tRedshiftOutput	Databases|Cloud
+tRedshiftOutputBulk	Databases|Cloud
+tRedshiftOutputBulkExec	Databases|Cloud
+tRedshiftRollback	Databases|Cloud
+tRedshiftRow	Databases|Cloud
+tRedshiftUnload	Databases|Cloud
+tReplace	Processing
+tReplaceList	Data Quality
+tReplicate	Orchestration
+tREST	Internet
+tRowGenerator	Misc
+tRSSInput	Internet
+tRSSOutput	Internet
+tRunJob	System|Orchestration
+tS3BucketCreate	Cloud
+tS3BucketDelete	Cloud
+tS3BucketExist	Cloud
+tS3BucketList	Cloud
+tS3Close	Cloud
+tS3Connection	Cloud
+tS3Copy	Cloud
+tS3Delete	Cloud
+tS3Get	Cloud
+tS3List	Cloud
+tS3Put	Cloud
+tSalesforceEinsteinBulkExec	Business|Cloud
+tSalesforceEinsteinOutputBulkExec	Business|Cloud
+tSampleRow	Processing
+tSchemaComplianceCheck	Data Quality
+tSCPClose	Internet
+tSCPConnection	Internet
+tSCPDelete	Internet
+tSCPFileExists	Internet
+tSCPFileList	Internet
+tSCPGet	Internet
+tSCPPut	Internet
+tSCPRename	Internet
+tSCPTruncate	Internet
+tSendMail	Internet
+tServerAlive	Misc
+tServiceNowConnection	Business|Cloud
+tServiceNowInput	Business|Cloud
+tServiceNowOutput	Business|Cloud
+tSetEnv	System
+tSetGlobalVar	Custom Code
+tSetKerberosConfiguration	Internet
+tSetKeystore	Internet
+tSetProxy	Internet
+tSleep	Orchestration
+tSOAP	Internet
+tSocketInput	Internet
+tSocketOutput	Internet
+tSortIn	Technical
+tSortOut	Technical
+tSortRow	Processing
+tSplitRow	Processing
+tSQLiteClose	Databases
+tSQLiteCommit	Databases
+tSQLiteConnection	Databases|ELT
+tSQLiteInput	Databases
+tSQLiteOutput	Databases
+tSQLiteRollback	Databases
+tSQLiteRow	Databases
+tSQLTemplate	ELT
+tSQLTemplateAggregate	ELT
+tSQLTemplateCommit	ELT
+tSQLTemplateFilterColumns	ELT
+tSQLTemplateFilterRows	ELT
+tSQLTemplateMerge	ELT
+tSQLTemplateRollback	ELT
+tSQSConnection	Cloud
+tSQSInput	Cloud
+tSQSMessageChangeVisibility	Cloud
+tSQSMessageDelete	Cloud
+tSQSOutput	Cloud
+tSQSQueueAttributes	Cloud
+tSQSQueueCreate	Cloud
+tSQSQueueDelete	Cloud
+tSQSQueueList	Cloud
+tSQSQueuePurge	Cloud
+tSSH	System
+tStatCatcher	Logs Errors
+tSVNLogInput	Internet
+tSybaseBulkExec	Databases
+tSybaseClose	Databases
+tSybaseCommit	Databases
+tSybaseConnection	Databases|ELT
+tSybaseInput	Databases
+tSybaseIQBulkExec	Databases
+tSybaseIQOutputBulkExec	Databases
+tSybaseOutput	Databases
+tSybaseOutputBulk	Databases
+tSybaseOutputBulkExec	Databases
+tSybaseRollback	Databases
+tSybaseRow	Databases
+tSybaseSCD	Databases|Business Intelligence
+tSybaseSCDELT	Databases|Business Intelligence
+tSybaseSP	Databases
+tSystem	System
+tTeradataClose	Databases
+tTeradataCommit	Databases
+tTeradataConnection	Databases|ELT
+tTeradataFastExport	Databases
+tTeradataFastLoad	Databases
+tTeradataFastLoadUtility	Databases
+tTeradataInput	Databases
+tTeradataMultiLoad	Databases
+tTeradataOutput	Databases
+tTeradataRollback	Databases
+tTeradataRow	Databases
+tTeradataSCD	Databases|Business Intelligence
+tTeradataSCDELT	Databases|Business Intelligence
+tTeradataTPTExec	Databases
+tTeradataTPTOutput	Technical
+tTeradataTPTUtility	Databases
+tTeradataTPump	Databases
+tUniqRow	Data Quality
+tUniqRowIn	Technical
+tUniqRowOut	Technical
+tUnite	Orchestration
+tVerticaBulkExec	Databases
+tVerticaClose	Databases
+tVerticaCommit	Databases
+tVerticaConnection	Databases
+tVerticaInput	Databases
+tVerticaOutput	Databases
+tVerticaOutputBulk	Databases
+tVerticaOutputBulkExec	Databases
+tVerticaRollback	Databases
+tVerticaRow	Databases
+tVerticaSCD	Databases|Business Intelligence
+tWaitForFile	Orchestration
+tWaitForSocket	Orchestration
+tWaitForSqlData	Orchestration
+tWarn	Logs Errors
+tWebService	Internet
+tWebServiceInput	Internet
+tWriteJSONField	Processing
+tWriteJSONFieldIn	XML
+tWriteXMLField	XML|Processing
+tWriteXMLFieldIn	XML
+tWriteXMLFieldOut	XML
+tXMLMap	XML|Processing
+tXMLMapIn	Technical
+tXMLMapOut	Technical
+tXMLRPCInput	Internet
+tXSDValidator	XML
+tXSLT	XML

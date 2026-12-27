@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+"""PipeCraft Private Registry: immutable signed-release store with role-separated mTLS.
+
+Implements the Private registry node from the PipeCraft Enterprise architecture:
+  - CI (`ci`):         POST /releases/<digest> (immutable write-once bundle publish)
+  - Approver (`approver`): GET signed files to review, PUT /releases/<digest>/approval.json
+  - Agent (`agent`):   GET approved signed files by digest for its enrolled scope & binding
+
+The registry holds no signing private keys and never exposes unapproved bundles to
+agents. Cryptographic verification of both Ed25519 signatures (release + approval)
+is enforced locally by pipecraft-agent against its configured trust roots.
+"""
+
+import argparse
+from contextlib import closing, contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import ssl
+import sys
+import tempfile
+import threading
+import time
+
+
+ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+DEVICE = re.compile(r"con|aux|prn|nul|com[0-9]|lpt[0-9]")
+DIGEST = re.compile(r"[a-f0-9]{64}")
+SIGNATURE = re.compile(r"[a-f0-9]{128}")
+TOKEN = re.compile(r"[!-~]{16,256}")
+ROLES = ("ci", "approver", "agent")
+RUNTIMES = ("csv-v1", "db-v1")
+RELEASE_FILES = ("project.flow.json", "release.json", "connections.json")
+ALL_FILES = ("project.flow.json", "release.json", "connections.json", "approval.json")
+MAX_PROJECT_BYTES = 2 * 1024 * 1024
+MAX_META_BYTES = 64 * 1024
+MAX_CONNECTIONS_BYTES = 256 * 1024
+MAX_PUBLISH_BODY = 4 * 1024 * 1024
+MAX_TTL_SECONDS = 366 * 86400
+MAX_TIME = 253402300799
+
+SCHEMA = """
+CREATE TABLE principals (
+    principal TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK(role IN ('ci','approver','agent')),
+    tenant TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    binding TEXT,
+    auth TEXT NOT NULL CHECK(auth IN ('cert','token')),
+    fingerprint TEXT UNIQUE NOT NULL,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+    created_at INTEGER NOT NULL,
+    CHECK((role = 'agent') = (binding IS NOT NULL))
+);
+CREATE TABLE releases (
+    digest TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    runtime TEXT NOT NULL CHECK(runtime IN ('csv-v1','db-v1')),
+    has_connections INTEGER NOT NULL CHECK(has_connections IN (0,1)),
+    project_size INTEGER NOT NULL CHECK(project_size > 0),
+    published_by TEXT NOT NULL,
+    published_at INTEGER NOT NULL
+);
+CREATE TABLE approvals (
+    digest TEXT NOT NULL REFERENCES releases(digest),
+    tenant TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    issued INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    approved_at INTEGER NOT NULL,
+    PRIMARY KEY (digest, tenant, environment, pool, binding),
+    CHECK(expires > issued)
+);
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    principal TEXT,
+    role TEXT,
+    digest TEXT,
+    binding TEXT
+);
+CREATE INDEX releases_scope ON releases(tenant, environment, pool, published_at DESC);
+PRAGMA user_version = 1;
+"""
+
+
+class Error(Exception):
+    def __init__(self, status, code):
+        self.status = status
+        self.code = code
+
+
+def check(ok, code="invalid_request", status=400):
+    if not ok:
+        raise Error(status, code)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def identifier(value, code="invalid_id"):
+    check(matches(ID, value) and not DEVICE.fullmatch(value), code)
+    return value
+
+
+def digest_id(value):
+    check(matches(DIGEST, value), "invalid_digest")
+    return value
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        check(key not in obj, "duplicate_key")
+        obj[key] = value
+    return obj
+
+
+def reject_number(value):
+    raise ValueError("only integers supported")
+
+
+def parse_strict_json(raw):
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=reject_number,
+            parse_float=reject_number,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Error(400, "invalid_json")
+
+
+def read_token(path):
+    raw = Path(path).read_bytes()
+    check(len(raw) <= 261, "invalid_token")
+    text = raw.decode("utf-8-sig").rstrip("\r\n")
+    check(matches(TOKEN, text), "invalid_token")
+    return text.encode("ascii")
+
+
+def cert_der_from_pem(path):
+    text = Path(path).read_text(encoding="ascii")
+    pem = text.strip()
+    check(
+        pem.startswith("-----BEGIN CERTIFICATE-----")
+        and pem.count("-----BEGIN CERTIFICATE-----") == 1,
+        "invalid_certificate",
+    )
+    return ssl.PEM_cert_to_DER_cert(pem)
+
+
+def ensure_no_symlink(path):
+    if os.path.islink(path):
+        raise Error(400, "invalid_path")
+
+
+def sync_dir(path):
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def mkdir_private(path):
+    ensure_no_symlink(path)
+    path.mkdir(parents=True, exist_ok=True)
+    ensure_no_symlink(path)
+    if os.name == "posix":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
+def write_immutable_file(target, data):
+    ensure_no_symlink(target.parent)
+    ensure_no_symlink(target)
+    if target.exists():
+        check(target.is_file(), "storage_error", 500)
+        check(target.read_bytes() == data, "release_conflict", 409)
+        return False
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "posix":
+            tmp_path.chmod(0o600)
+        try:
+            os.link(tmp_path, target)
+            tmp_path.unlink()
+        except FileExistsError:
+            tmp_path.unlink(missing_ok=True)
+            check(target.read_bytes() == data, "release_conflict", 409)
+            return False
+        except OSError:
+            os.replace(tmp_path, target)
+        sync_dir(target.parent)
+        return True
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_atomic_replace(target, data):
+    ensure_no_symlink(target.parent)
+    ensure_no_symlink(target)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "posix":
+            tmp_path.chmod(0o600)
+        os.replace(tmp_path, target)
+        sync_dir(target.parent)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def validate_release_bundle(digest, project_bytes, release_bytes, connections_bytes):
+    digest_id(digest)
+    check(1 <= len(project_bytes) <= MAX_PROJECT_BYTES, "invalid_project_size")
+    check(1 <= len(release_bytes) <= MAX_META_BYTES, "invalid_release_size")
+    check(sha256_hex(project_bytes) == digest, "digest_mismatch")
+
+    proj_obj = parse_strict_json(project_bytes)
+    check(isinstance(proj_obj, dict), "invalid_project")
+
+    rel_obj = parse_strict_json(release_bytes)
+    check(
+        isinstance(rel_obj, dict)
+        and set(rel_obj.keys()) == {"record", "signature"}
+        and matches(SIGNATURE, rel_obj["signature"])
+        and isinstance(rel_obj["record"], dict),
+        "invalid_release_manifest",
+    )
+    record = rel_obj["record"]
+    check(record.get("digest") == digest, "manifest_digest_mismatch")
+    runtime = record.get("runtime")
+    check(runtime in RUNTIMES, "unsupported_runtime")
+    inputs = record.get("inputs")
+    check(
+        isinstance(inputs, list) and all(isinstance(x, str) and len(x) <= 255 for x in inputs),
+        "invalid_release_manifest",
+    )
+    db_bindings = record.get("db_bindings", [])
+    check(
+        isinstance(db_bindings, list)
+        and all(isinstance(x, str) and len(x) <= 255 for x in db_bindings),
+        "invalid_release_manifest",
+    )
+    check(isinstance(record.get("output"), str) and len(record["output"]) <= 255, "invalid_release_manifest")
+
+    expected_conn_sha = record.get("connections_sha256")
+    if expected_conn_sha is not None:
+        check(matches(DIGEST, expected_conn_sha), "invalid_connections_digest")
+        check(connections_bytes is not None, "missing_connections")
+        check(1 <= len(connections_bytes) <= MAX_CONNECTIONS_BYTES, "invalid_connections_size")
+        check(sha256_hex(connections_bytes) == expected_conn_sha, "connections_digest_mismatch")
+        conn_obj = parse_strict_json(connections_bytes)
+        check(isinstance(conn_obj, dict), "invalid_connections")
+        has_connections = True
+    else:
+        check(connections_bytes is None, "unexpected_connections")
+        has_connections = False
+    return runtime, has_connections
+
+
+def validate_approval_record(digest, approval_bytes, scope):
+    digest_id(digest)
+    check(1 <= len(approval_bytes) <= MAX_META_BYTES, "invalid_approval_size")
+    obj = parse_strict_json(approval_bytes)
+    check(
+        isinstance(obj, dict)
+        and set(obj.keys()) == {"record", "signature"}
+        and matches(SIGNATURE, obj["signature"])
+        and isinstance(obj["record"], dict),
+        "invalid_approval",
+    )
+    rec = obj["record"]
+    check(set(rec.keys()) == {"digest", "scope", "issued", "expires"}, "invalid_approval")
+    check(rec["digest"] == digest, "approval_digest_mismatch")
+    rec_scope = rec["scope"]
+    check(
+        isinstance(rec_scope, dict)
+        and set(rec_scope.keys()) == {"tenant", "environment", "pool", "binding"},
+        "invalid_approval_scope",
+    )
+    tenant, environment, pool = scope
+    check(
+        rec_scope["tenant"] == tenant
+        and rec_scope["environment"] == environment
+        and rec_scope["pool"] == pool,
+        "approval_scope_mismatch",
+        403,
+    )
+    binding = identifier(rec_scope["binding"], "invalid_binding")
+    issued, expires = rec["issued"], rec["expires"]
+    check(
+        type(issued) is int
+        and type(expires) is int
+        and 0 < issued <= MAX_TIME
+        and issued < expires <= MAX_TIME
+        and expires - issued <= MAX_TTL_SECONDS,
+        "invalid_approval_window",
+    )
+    return binding, issued, expires
+
+
+def event(db, now, action, principal=None, role=None, digest=None, binding=None):
+    db.execute(
+        "INSERT INTO events(at, action, principal, role, digest, binding) VALUES (?,?,?,?,?,?)",
+        (int(now), action, principal, role, digest, binding),
+    )
+
+
+def approval_filename(tenant, environment, pool, binding):
+    return f"{tenant}__{environment}__{pool}__{binding}.json"
+
+
+class Registry:
+    def __init__(self, root, *, clock=time.time):
+        self.root = Path(root).resolve()
+        self.db_path = self.root / "registry.db"
+        self.blobs = self.root / "blobs"
+        self.clock = clock
+
+    def init(self):
+        ensure_no_symlink(self.root)
+        mkdir_private(self.root)
+        mkdir_private(self.blobs)
+        if not self.db_path.exists():
+            with closing(sqlite3.connect(self.db_path, timeout=15, isolation_level=None)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.executescript(SCHEMA)
+            if os.name == "posix":
+                try:
+                    self.db_path.chmod(0o600)
+                except OSError:
+                    pass
+        return self
+
+    def _connect(self, *, create=False):
+        if create:
+            self.init()
+        else:
+            check(self.db_path.is_file(), "missing_registry", 503)
+        db = sqlite3.connect(self.db_path, timeout=15, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != 1:
+            db.close()
+            raise Error(500, "unsupported_registry")
+        return db
+
+    @contextmanager
+    def transaction(self, *, create=False):
+        db = self._connect(create=create)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield db, self.clock()
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    def _blob_dir(self, digest):
+        digest_id(digest)
+        path = (self.blobs / digest).resolve()
+        check(path.parent == self.blobs.resolve(), "invalid_path")
+        ensure_no_symlink(self.blobs)
+        ensure_no_symlink(path)
+        return path
+
+    def allow(self, principal, role, scope, auth, credential, *, binding=None):
+        identifier(principal)
+        check(role in ROLES, "invalid_role")
+        tenant, environment, pool = (identifier(x) for x in scope)
+        if role == "agent":
+            binding = identifier(binding, "invalid_binding")
+        else:
+            check(binding is None, "unexpected_binding")
+        check(auth in ("cert", "token"), "invalid_auth")
+        fp = sha256_hex(credential)
+        with self.transaction(create=True) as (db, now):
+            existing = db.execute(
+                "SELECT role, tenant, environment, pool, binding FROM principals WHERE principal=?",
+                (principal,),
+            ).fetchone()
+            if existing:
+                check(
+                    (existing["role"], existing["tenant"], existing["environment"],
+                     existing["pool"], existing["binding"])
+                    == (role, tenant, environment, pool, binding),
+                    "principal_scope_conflict",
+                    409,
+                )
+            clash = db.execute(
+                "SELECT principal FROM principals WHERE fingerprint=? AND principal<>?",
+                (fp, principal),
+            ).fetchone()
+            check(clash is None, "credential_in_use", 409)
+            db.execute(
+                """INSERT INTO principals(principal,role,tenant,environment,pool,binding,auth,fingerprint,enabled,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,1,?)
+                   ON CONFLICT(principal) DO UPDATE SET auth=excluded.auth, fingerprint=excluded.fingerprint, enabled=1""",
+                (principal, role, tenant, environment, pool, binding, auth, fp, int(now)),
+            )
+            event(db, now, "principal_allowed", principal=principal, role=role, binding=binding)
+        return {"principal": principal, "role": role, "tenant": tenant,
+                "environment": environment, "pool": pool, "binding": binding, "fingerprint": fp}
+
+    def revoke(self, principal):
+        identifier(principal)
+        with self.transaction() as (db, now):
+            row = db.execute(
+                "SELECT role, binding FROM principals WHERE principal=?", (principal,)
+            ).fetchone()
+            check(row is not None, "not_found", 404)
+            db.execute("UPDATE principals SET enabled=0 WHERE principal=?", (principal,))
+            event(db, now, "principal_revoked", principal=principal, role=row["role"], binding=row["binding"])
+        return {"principal": principal, "enabled": False}
+
+    def authenticate(self, auth, credential, claimed_name=None):
+        fp = sha256_hex(credential)
+        with self.transaction() as (db, _now):
+            row = db.execute(
+                "SELECT * FROM principals WHERE auth=? AND fingerprint=? AND enabled=1",
+                (auth, fp),
+            ).fetchone()
+        check(row is not None, "forbidden", 403)
+        if claimed_name is not None:
+            check(claimed_name == row["principal"], "forbidden", 403)
+        return dict(row)
+
+    def publish_bundle(self, who, digest, project_bytes, release_bytes, connections_bytes=None):
+        check(who["role"] == "ci", "forbidden", 403)
+        scope = (who["tenant"], who["environment"], who["pool"])
+        runtime, has_connections = validate_release_bundle(
+            digest, project_bytes, release_bytes, connections_bytes
+        )
+        bdir = self._blob_dir(digest)
+        with self.transaction() as (db, now):
+            existing = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
+            if existing:
+                check(
+                    (existing["tenant"], existing["environment"], existing["pool"]) == scope
+                    and existing["runtime"] == runtime
+                    and bool(existing["has_connections"]) == has_connections,
+                    "release_conflict",
+                    409,
+                )
+            mkdir_private(bdir)
+            changed = False
+            changed |= write_immutable_file(bdir / "project.flow.json", project_bytes)
+            changed |= write_immutable_file(bdir / "release.json", release_bytes)
+            if connections_bytes is not None:
+                changed |= write_immutable_file(bdir / "connections.json", connections_bytes)
+            if not existing:
+                db.execute(
+                    """INSERT INTO releases(digest,tenant,environment,pool,runtime,has_connections,project_size,published_by,published_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (digest, scope[0], scope[1], scope[2], runtime,
+                     int(has_connections), len(project_bytes), who["principal"], int(now)),
+                )
+                event(db, now, "release_published", principal=who["principal"], role="ci", digest=digest)
+                return {"digest": digest, "runtime": runtime, "has_connections": has_connections,
+                        "published": True, "idempotent": False}
+            if changed:
+                event(db, now, "release_reconciled", principal=who["principal"], role="ci", digest=digest)
+            return {"digest": digest, "runtime": runtime, "has_connections": has_connections,
+                    "published": True, "idempotent": True}
+
+    def approve_digest(self, who, digest, approval_bytes):
+        check(who["role"] == "approver", "forbidden", 403)
+        scope = (who["tenant"], who["environment"], who["pool"])
+        binding, issued, expires = validate_approval_record(digest, approval_bytes, scope)
+        app_sha = sha256_hex(approval_bytes)
+        bdir = self._blob_dir(digest)
+        with self.transaction() as (db, now):
+            rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
+            check(rel is not None, "not_found", 404)
+            check(
+                (rel["tenant"], rel["environment"], rel["pool"]) == scope,
+                "not_found",
+                404,
+            )
+            prev = db.execute(
+                """SELECT * FROM approvals
+                   WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
+                (digest, scope[0], scope[1], scope[2], binding),
+            ).fetchone()
+            if prev:
+                if prev["sha256"] == app_sha:
+                    return {"digest": digest, "binding": binding, "issued": issued,
+                            "expires": expires, "approved": True, "idempotent": True}
+                check(issued > prev["issued"], "stale_approval", 409)
+            app_dir = bdir / "approvals"
+            mkdir_private(app_dir)
+            target = app_dir / approval_filename(scope[0], scope[1], scope[2], binding)
+            write_atomic_replace(target, approval_bytes)
+            db.execute(
+                """INSERT INTO approvals(digest,tenant,environment,pool,binding,issued,expires,sha256,approved_by,approved_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(digest,tenant,environment,pool,binding) DO UPDATE SET
+                     issued=excluded.issued, expires=excluded.expires, sha256=excluded.sha256,
+                     approved_by=excluded.approved_by, approved_at=excluded.approved_at""",
+                (digest, scope[0], scope[1], scope[2], binding, issued, expires,
+                 app_sha, who["principal"], int(now)),
+            )
+            event(db, now, "digest_approved", principal=who["principal"], role="approver",
+                  digest=digest, binding=binding)
+            return {"digest": digest, "binding": binding, "issued": issued,
+                    "expires": expires, "approved": True, "idempotent": False}
+
+    def list_releases(self, who, limit=200):
+        check(who["role"] in ("ci", "approver"), "forbidden", 403)
+        limit = max(1, min(int(limit), 200))
+        scope = (who["tenant"], who["environment"], who["pool"])
+        with self.transaction() as (db, now):
+            rows = db.execute(
+                """SELECT digest, runtime, has_connections, project_size, published_at
+                   FROM releases WHERE tenant=? AND environment=? AND pool=?
+                   ORDER BY published_at DESC, digest ASC LIMIT ?""",
+                (*scope, limit),
+            ).fetchall()
+            out = []
+            for row in rows:
+                apps = db.execute(
+                    """SELECT binding, issued, expires FROM approvals
+                       WHERE digest=? AND tenant=? AND environment=? AND pool=?
+                       ORDER BY binding ASC""",
+                    (row["digest"], *scope),
+                ).fetchall()
+                out.append({
+                    "digest": row["digest"],
+                    "runtime": row["runtime"],
+                    "has_connections": bool(row["has_connections"]),
+                    "project_size": row["project_size"],
+                    "published_at": row["published_at"],
+                    "approvals": [
+                        {"binding": a["binding"], "issued": a["issued"], "expires": a["expires"],
+                         "active": a["issued"] <= now < a["expires"]}
+                        for a in apps
+                    ],
+                })
+        return {"releases": out}
+
+    def get_metadata(self, who, digest):
+        digest_id(digest)
+        scope = (who["tenant"], who["environment"], who["pool"])
+        with self.transaction() as (db, now):
+            rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
+            check(rel is not None and (rel["tenant"], rel["environment"], rel["pool"]) == scope,
+                  "not_found", 404)
+            if who["role"] == "agent":
+                app = db.execute(
+                    """SELECT issued, expires FROM approvals
+                       WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
+                    (digest, *scope, who["binding"]),
+                ).fetchone()
+                check(app is not None and app["issued"] <= now < app["expires"], "not_found", 404)
+                return {
+                    "digest": digest,
+                    "runtime": rel["runtime"],
+                    "has_connections": bool(rel["has_connections"]),
+                    "binding": who["binding"],
+                    "issued": app["issued"],
+                    "expires": app["expires"],
+                }
+            apps = db.execute(
+                """SELECT binding, issued, expires FROM approvals
+                   WHERE digest=? AND tenant=? AND environment=? AND pool=?
+                   ORDER BY binding ASC""",
+                (digest, *scope),
+            ).fetchall()
+            return {
+                "digest": digest,
+                "runtime": rel["runtime"],
+                "has_connections": bool(rel["has_connections"]),
+                "project_size": rel["project_size"],
+                "published_at": rel["published_at"],
+                "approvals": [
+                    {"binding": a["binding"], "issued": a["issued"], "expires": a["expires"],
+                     "active": a["issued"] <= now < a["expires"]}
+                    for a in apps
+                ],
+            }
+
+    def fetch_file(self, who, digest, filename):
+        digest_id(digest)
+        check(filename in ALL_FILES, "not_found", 404)
+        check(who["role"] in ("approver", "agent"), "forbidden", 403)
+        scope = (who["tenant"], who["environment"], who["pool"])
+        bdir = self._blob_dir(digest)
+        with self.transaction() as (db, now):
+            rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
+            check(rel is not None and (rel["tenant"], rel["environment"], rel["pool"]) == scope,
+                  "not_found", 404)
+            if who["role"] == "approver":
+                check(filename in RELEASE_FILES, "forbidden", 403)
+            else:
+                app = db.execute(
+                    """SELECT issued, expires, sha256 FROM approvals
+                       WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
+                    (digest, *scope, who["binding"]),
+                ).fetchone()
+                check(app is not None and app["issued"] <= now < app["expires"], "not_found", 404)
+            if filename == "connections.json":
+                check(bool(rel["has_connections"]), "not_found", 404)
+            if filename == "approval.json":
+                path = bdir / "approvals" / approval_filename(*scope, who["binding"])
+            else:
+                path = bdir / filename
+            ensure_no_symlink(path)
+            check(path.is_file(), "not_found", 404)
+            data = path.read_bytes()
+            if filename == "approval.json":
+                check(sha256_hex(data) == app["sha256"], "storage_error", 500)
+            elif filename == "project.flow.json":
+                check(sha256_hex(data) == digest, "storage_error", 500)
+            event(db, now, "file_fetched", principal=who["principal"], role=who["role"],
+                  digest=digest, binding=who["binding"])
+            return data
+
+    def principals(self):
+        with self.transaction() as (db, _now):
+            rows = db.execute(
+                """SELECT principal, role, tenant, environment, pool, binding, auth, enabled, created_at
+                   FROM principals ORDER BY role, principal"""
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def all_releases(self, limit=200):
+        limit = max(1, min(int(limit), 500))
+        with self.transaction() as (db, now):
+            rows = db.execute(
+                """SELECT digest, tenant, environment, pool, runtime, has_connections, project_size, published_by, published_at
+                   FROM releases ORDER BY published_at DESC, digest ASC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            out = []
+            for row in rows:
+                apps = db.execute(
+                    """SELECT binding, issued, expires, approved_by FROM approvals
+                       WHERE digest=? AND tenant=? AND environment=? AND pool=?
+                       ORDER BY binding ASC""",
+                    (row["digest"], row["tenant"], row["environment"], row["pool"]),
+                ).fetchall()
+                item = dict(row)
+                item["has_connections"] = bool(item["has_connections"])
+                item["approvals"] = [
+                    {**dict(a), "active": a["issued"] <= now < a["expires"]} for a in apps
+                ]
+                out.append(item)
+            return out
+
+    def events(self, limit=100):
+        limit = max(1, min(int(limit), 500))
+        with self.transaction() as (db, _now):
+            rows = db.execute(
+                "SELECT seq, at, action, principal, role, digest, binding FROM events ORDER BY seq DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+
+class Handler(BaseHTTPRequestHandler):
+    """Strict, single-request HTTP handler. Never logs URLs, headers or bodies."""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self.reply_json(code, {"error": "invalid_request"})
+
+    def single(self, name, default=None):
+        values = self.headers.get_all(name, [])
+        check(len(values) <= 1)
+        return values[0] if values else default
+
+    def reply_json(self, status, obj):
+        self.close_connection = True
+        data = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.send_response_only(status)
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def reply_raw(self, data, digest_header):
+        self.close_connection = True
+        self.send_response_only(200)
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-PipeCraft-Digest", digest_header)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _read_body(self, limit):
+        check(self.single("Transfer-Encoding") is None and self.single("Content-Encoding") is None)
+        length = self.single("Content-Length", "0")
+        check(re.fullmatch(r"[0-9]{1,10}", length))
+        size = int(length)
+        check(size <= limit, "too_large", 413)
+        raw = self.rfile.read(size)
+        check(len(raw) == size)
+        return raw
+
+    def _auth(self):
+        authorization = self.single("Authorization", "")
+        if self.server.tls is None:
+            check(authorization.startswith("Bearer ") and matches(TOKEN, authorization[7:]),
+                  "forbidden", 403)
+            auth, credential = "token", authorization[7:].encode("ascii")
+        else:
+            check(not authorization, "forbidden", 403)
+            auth, credential = "cert", self.connection.getpeercert(binary_form=True)
+            check(credential, "forbidden", 403)
+        claimed = self.single("X-PipeCraft-Principal")
+        if claimed is None:
+            claimed = self.single("X-PipeCraft-Agent")
+        else:
+            check(self.single("X-PipeCraft-Agent") is None)
+        if claimed is not None:
+            claimed = identifier(claimed, "forbidden")
+        return self.server.registry.authenticate(auth, credential, claimed)
+
+    def _dispatch(self):
+        check(self.request_version in ("HTTP/1.0", "HTTP/1.1"))
+        check(self.requestline.split()[1] == self.path)
+        if self.command == "GET" and self.path == "/health":
+            self._read_body(0)
+            return ("json", 200, {"status": "ok"})
+
+        who = self._auth()
+        reg = self.server.registry
+
+        if self.command == "GET" and self.path == "/releases":
+            self._read_body(0)
+            return ("json", 200, reg.list_releases(who))
+
+        match = re.fullmatch(r"/releases/([a-f0-9]{64})(?:/([a-z0-9._-]+))?", self.path)
+        check(match is not None, "not_found", 404)
+        digest, filename = match.groups()
+
+        if self.command == "GET":
+            self._read_body(0)
+            if filename is None:
+                return ("json", 200, reg.get_metadata(who, digest))
+            data = reg.fetch_file(who, digest, filename)
+            return ("raw", data, sha256_hex(data))
+
+        if self.command == "POST" and filename is None:
+            ctype = self.single("Content-Type", "").split(";")[0].strip().lower()
+            check(ctype == "application/json", "expected_json", 415)
+            raw = self._read_body(MAX_PUBLISH_BODY)
+            body = parse_strict_json(raw)
+            check(isinstance(body, dict), "invalid_request")
+            proj_text = body.get("project")
+            rel_text = body.get("release")
+            conn_text = body.get("connections")
+            check(isinstance(proj_text, str) and isinstance(rel_text, str), "invalid_request")
+            check(conn_text is None or isinstance(conn_text, str), "invalid_request")
+            result = reg.publish_bundle(
+                who,
+                digest,
+                proj_text.encode("utf-8"),
+                rel_text.encode("utf-8"),
+                None if conn_text is None else conn_text.encode("utf-8"),
+            )
+            return ("json", 200, result)
+
+        if self.command == "PUT" and filename == "approval.json":
+            ctype = self.single("Content-Type", "").split(";")[0].strip().lower()
+            check(ctype == "application/json", "expected_json", 415)
+            raw = self._read_body(MAX_META_BYTES)
+            result = reg.approve_digest(who, digest, raw)
+            return ("json", 200, result)
+
+        raise Error(405, "wrong_method")
+
+    def _handle(self):
+        try:
+            kind, *rest = self._dispatch()
+        except Error as exc:
+            self.reply_json(exc.status, {"error": exc.code})
+        except (ValueError, RecursionError):
+            self.send_error(400)
+        except (OSError, sqlite3.Error):
+            self.reply_json(503, {"error": "unavailable"})
+        else:
+            if kind == "raw":
+                self.reply_raw(rest[0], rest[1])
+            else:
+                self.reply_json(rest[0], rest[1])
+
+    do_GET = _handle
+    do_POST = _handle
+    do_PUT = _handle
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name == "posix"
+
+    def __init__(self, address, registry, tls=None):
+        check(tls is not None or address[0] == "127.0.0.1", "loopback_required")
+        self.registry = registry
+        self.tls = tls
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def finish_request(self, request, client_address):
+        request.settimeout(10)
+        if self.tls is not None:
+            try:
+                request = self.tls.wrap_socket(request, server_side=True)
+            except (OSError, ssl.SSLError):
+                return
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            if self.tls is not None:
+                try:
+                    request.close()
+                except OSError:
+                    pass
+
+
+def tls_context(cert, key, ca):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_cert_chain(certfile=cert, keyfile=key)
+    ctx.load_verify_locations(cafile=ca)
+    return ctx
+
+
+def _add_scope(parser):
+    parser.add_argument("--tenant", default="demo")
+    parser.add_argument("--environment", default="qa")
+    parser.add_argument("--pool", default="default")
+
+
+def _add_auth(parser):
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--client-cert", help="PEM leaf certificate to pin by SHA-256")
+    group.add_argument("--token-file", help="Dev-loopback bearer token file")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="PipeCraft Private Registry")
+    parser.add_argument("--root", required=True, help="Private registry state directory")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Initialize registry storage")
+
+    for cmd_name, role in (("allow-ci", "ci"), ("allow-approver", "approver"), ("allow-agent", "agent")):
+        p = sub.add_parser(cmd_name, help=f"Enroll a {role} identity")
+        p.add_argument("--name", required=True)
+        _add_scope(p)
+        if role == "agent":
+            p.add_argument("--binding", default="v1")
+        _add_auth(p)
+        p.set_defaults(_role=role)
+
+    p_rev = sub.add_parser("revoke", help="Revoke an enrolled identity")
+    p_rev.add_argument("--name", required=True)
+
+    sub.add_parser("principals", help="List enrolled identities")
+
+    p_rel = sub.add_parser("releases", help="List stored releases")
+    p_rel.add_argument("--limit", type=int, default=200)
+
+    p_ev = sub.add_parser("events", help="List audit events")
+    p_ev.add_argument("--limit", type=int, default=100)
+
+    p_serve = sub.add_parser("serve", help="Run the Private Registry HTTPS server")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=9444)
+    p_serve.add_argument("--dev-loopback", action="store_true")
+    p_serve.add_argument("--ca")
+    p_serve.add_argument("--cert")
+    p_serve.add_argument("--key")
+
+    args = parser.parse_args(argv)
+    reg = Registry(args.root)
+    try:
+        if args.command == "init":
+            reg.init()
+            print(json.dumps({"initialized": True}))
+        elif args.command in ("allow-ci", "allow-approver", "allow-agent"):
+            if args.client_cert:
+                auth, cred = "cert", cert_der_from_pem(args.client_cert)
+            else:
+                auth, cred = "token", read_token(args.token_file)
+            result = reg.allow(
+                args.name,
+                args._role,
+                (args.tenant, args.environment, args.pool),
+                auth,
+                cred,
+                binding=getattr(args, "binding", None),
+            )
+            print(json.dumps(result))
+        elif args.command == "revoke":
+            print(json.dumps(reg.revoke(args.name)))
+        elif args.command == "principals":
+            print(json.dumps(reg.principals()))
+        elif args.command == "releases":
+            print(json.dumps(reg.all_releases(args.limit)))
+        elif args.command == "events":
+            print(json.dumps(reg.events(args.limit)))
+        elif args.command == "serve":
+            if args.dev_loopback:
+                check(args.host == "127.0.0.1", "loopback_required")
+                check(not any((args.ca, args.cert, args.key)), "invalid_tls_config")
+                tls = None
+            else:
+                check(all((args.ca, args.cert, args.key)), "tls_required")
+                tls = tls_context(args.cert, args.key, args.ca)
+            reg.init()
+            server = Server((args.host, args.port), reg, tls=tls)
+            print(json.dumps({"listening": f"{args.host}:{server.server_port}",
+                              "tls": tls is not None}), flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
+    except Error as exc:
+        print(json.dumps({"error": exc.code}), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    raise SystemExit(main())

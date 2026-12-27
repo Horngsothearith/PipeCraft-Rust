@@ -1,0 +1,124 @@
+//! Native service entry points and a single-use, OS-confined runner.
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+#[path = "host/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "host/windows.rs"]
+mod platform;
+
+#[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
+compile_error!("The agent requires x86-64 Windows or Linux");
+
+type Callback = Box<dyn FnOnce(Arc<AtomicBool>) -> io::Result<()> + Send>;
+static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn request_stop() {
+    if let Some(stop) = STOP.get() {
+        stop.store(true, Ordering::Release);
+    }
+}
+
+pub fn serve(
+    service: bool,
+    callback: impl FnOnce(Arc<AtomicBool>) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    // Only one service event loop per process. Handlers never access freed memory.
+    STOP.set(Arc::new(AtomicBool::new(false)))
+        .map_err(|_| io::Error::from(io::ErrorKind::AlreadyExists))?;
+    platform::serve(service, Box::new(callback))
+}
+
+pub struct Child {
+    inner: platform::Process,
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Child {
+    pub fn try_wait(&mut self) -> io::Result<Option<bool>> {
+        let status = self.inner.try_wait()?;
+        if status.is_none() && self.started.elapsed() >= self.timeout {
+            self.inner.terminate()?;
+            return Ok(Some(false));
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.inner.terminate();
+    }
+}
+
+fn require_plain(path: &Path, directory: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if (if directory {
+        !meta.is_dir()
+    } else {
+        !meta.is_file()
+    }) || !platform::plain(path, &meta)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "runner path must be a local, unlinked file or directory",
+        ));
+    }
+    Ok(())
+}
+
+pub fn launch(exe: &Path, attempt: &Path, memory_mb: u64, timeout_secs: u64) -> io::Result<Child> {
+    if !exe.is_absolute() || !attempt.is_absolute() || memory_mb == 0 || timeout_secs == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for path in [exe, attempt] {
+        pipecraft_core::workspace::require_local(path)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    }
+    #[cfg(windows)]
+    let ancestors = platform::pin(attempt)?;
+    let memory = memory_mb
+        .checked_mul(1024 * 1024)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // Cargo installs hard-linked executables. Validate the trusted program
+    // separately from the untrusted attempt tree.
+    if !fs::symlink_metadata(exe)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_plain(attempt, true)?;
+    require_plain(&attempt.join("project.flow.json"), false)?;
+    let ws = attempt.join("Workspace");
+    require_plain(&ws, true)?;
+    require_plain(&ws.join("Input"), true)?;
+    for entry in fs::read_dir(ws.join("Input"))? {
+        require_plain(&entry?.path(), false)?;
+    }
+    // A stale or partly used attempt cannot be relaunched. The supervisor
+    // creates a new, private directory for every attempt.
+    for dir in ["Output", "Contexts", "Projects"] {
+        fs::create_dir(ws.join(dir))?;
+    }
+    File::create_new(ws.join(".session"))?;
+    File::create_new(attempt.join("result.json"))?;
+    Ok(Child {
+        inner: platform::spawn(exe, attempt, memory, timeout_secs)?,
+        #[cfg(windows)]
+        _ancestors: ancestors,
+        started: Instant::now(),
+        timeout: Duration::from_secs(timeout_secs),
+    })
+}
+#[cfg(test)]
+#[path = "host/tests.rs"]
+mod tests;

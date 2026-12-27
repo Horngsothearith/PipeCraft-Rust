@@ -1,0 +1,82 @@
+name: pipecraft
+
+x-control: &control
+  platform: linux/amd64
+  build:
+    context: .
+    dockerfile: deploy/agent/docker/Dockerfile
+    target: control
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  environment:
+    PIPECRAFT_LOCALHOST_HOST: host.docker.internal
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  volumes:
+    - control-data:/control
+  depends_on:
+    setup:
+      condition: service_completed_successfully
+
+services:
+  setup:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: deploy/agent/docker/Dockerfile
+      target: setup
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    volumes:
+      - control-data:/control
+      - agent-data:/state
+
+  control:
+    <<: *control
+    command: [python, -B, control.py, --db, /control/control.db, serve,
+              --host, 0.0.0.0, --port, "9443", --ca, /control/ca.pem,
+              --cert, /control/server.pem, --key, /control/server.key]
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 9443), 2).close()"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
+
+  agent:
+    extends:
+      file: deploy/agent/docker/worker.yaml
+      service: agent
+    environment:
+      PIPECRAFT_LOCALHOST_HOST: host.docker.internal
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      control:
+        condition: service_healthy
+
+  console:
+    <<: *control
+    command: [python, -B, control_center.py, serve, --db, /control/control.db,
+              --host, 0.0.0.0, --port, "8443", --cert, /control/server.pem,
+              --key, /control/server.key, --admin-token-file, /control/operator.token]
+    ports:
+      - "127.0.0.1:${PIPECRAFT_CONSOLE_PORT:-8443}:8443"
+    healthcheck:
+      test: [CMD, python, -c, "import ssl, urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/api/auth/session', context=ssl.create_default_context(cafile='/control/ca.pem'), timeout=2).close()"]
+      interval: 15s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  agent-data:
+  control-data:

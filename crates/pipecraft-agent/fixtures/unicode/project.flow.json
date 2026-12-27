@@ -1,0 +1,1 @@
+{"version":1,"name":"Unicode","steps":[{"component":"read","values":["international.csv"],"key":"9955986ebf54428eadab66da17e68313","x":-1,"y":-1},{"component":"write","values":["international","CSV"],"key":"edb63a6d50f945c1ac161c23b5bd9367","x":-1,"y":-1}],"links":[]}

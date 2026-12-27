@@ -1,0 +1,381 @@
+//! Private, permit-gated PostgreSQL publisher and read-only source snapshots.
+//! No database credentials, rows or driver errors enter the control protocol.
+use crate::{
+    control::Claim,
+    policy,
+    staging::{verify_csv, verify_connections_exist, Counts},
+    store::*,
+};
+use anyhow::{ensure, Context, Result};
+use pipecraft_core::{
+    database::{format_pg_literal, open_connection, quote_identifier, quote_single, DbConn, DbError,
+               DbParam, DbProfile, DbQueryResult},
+    db_schema::{compare_schema, DbColumnSpec, TargetColumns},
+    engine::stage_database_project,
+    error::CancelFlag,
+    project::{Project, Step},
+    table::Table,
+    workspace::{check_name, read_limited, require_local, Workspace, MAX_CONNECTION_BYTES},
+};
+use serde::{Deserialize, Serialize};
+
+const PG: &str = "PostgreSQL";
+
+/// No serialized profile or password. Both the binding and the destination
+/// installation must still be the same if the agent restarts after a grant.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    profile_sha256: String,
+    installation: String,
+    relation: u32,
+    snapshot_sha256: String,
+    source_rows: u64,
+    batch: usize,
+}
+
+pub struct Staged {
+    pub counts: Counts,
+    pub bytes: Vec<u8>,
+    pub proof: Option<Proof>,
+}
+
+fn binding(store: &Store, name: &str) -> Result<(DbProfile, String)> {
+    verify_connections_exist(store, &[name.to_owned()])?;
+    let path = store.root.join("connections").join(format!("{name}.db.json"));
+    let bytes = read_limited(&path, MAX_CONNECTION_BYTES)?;
+    let mut profile = DbProfile::deserialize(&bytes)?;
+    ensure!(
+        profile.name == name
+            && profile.provider == PG
+            && matches!(profile.driver.as_str(), "" | "PostgreSQL Unicode" | "PostgreSQL Unicode(x64)")
+            && !profile.integrated_auth
+            && !profile.database.trim().is_empty()
+            && !profile.username.trim().is_empty()
+            && (profile.extra.is_empty() || profile.extra.eq_ignore_ascii_case("SSLMode=verify-full")),
+        "unsupported database profile"
+    );
+    if profile.use_tls {
+        // The desktop's PostgreSQL SSLMode=prefer is insufficient for an agent.
+        profile.extra = "SSLMode=verify-full".into();
+    } else {
+        ensure!(
+            matches!(profile.host.as_str(), "127.0.0.1" | "::1") && profile.extra.is_empty(),
+            "unencrypted database connections require a loopback address"
+        );
+    }
+    Ok((profile, sha(&bytes)))
+}
+
+fn sql<T>(r: Result<T, DbError>) -> Result<T> {
+    r.map_err(|_| anyhow::anyhow!("database statement failed"))
+}
+
+fn transaction<T>(
+    profile: &DbProfile, timeout: u64, read_only: bool, cancel: &CancelFlag,
+    work: impl FnOnce(&mut dyn DbConn) -> Result<T>,
+) -> Result<T> {
+    let mut conn = open_connection(profile, cancel).map_err(|_| anyhow::anyhow!("connection failed"))?;
+    sql(conn.begin_transaction())?;
+    let result = (|| {
+        let mode = if read_only {
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        } else {
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
+        };
+        sql(conn.execute(mode, &[], cancel))?;
+        sql(conn.execute(&format!("SET LOCAL statement_timeout = '{}s'", timeout), &[], cancel))?;
+        sql(conn.execute("SET LOCAL search_path TO pg_catalog, public", &[], cancel))?;
+        let who = sql(conn.query(
+            "SELECT current_user, current_database(), current_setting('transaction_read_only')
+             FROM pg_catalog.pg_roles WHERE rolname = current_user AND NOT rolsuper
+             AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls",
+            &[], 2, cancel))?;
+        let expected = if read_only { "on" } else { "off" };
+        ensure!(who.rows == [[&profile.username, &profile.database, expected]], "invalid database identity");
+        let value = work(conn.as_mut())?;
+        cancel.check()?;
+        Ok(value)
+    })();
+    if result.is_err() || read_only {
+        conn.rollback();
+    } else {
+        // A lost commit reply is ambiguous. Reconnect and inspect the durable
+        // receipt on the next pass; never infer success from this connection.
+        sql(conn.commit())?;
+    }
+    result
+}
+
+// A metadata line followed by CSV records preserves the engine's complete
+// typed table without ever deserializing untrusted offsets into its UTF-8 arena.
+fn seal(table: &Table) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(table.columns())?;
+    data.push(b'\n');
+    let mut writer = csv::Writer::from_writer(data);
+    writer.write_record(table.headers())?;
+    for row in 0..table.row_count() {
+        writer.write_record((0..table.col_count()).map(|col| table.cell(row, col)))?;
+    }
+    let bytes = writer.into_inner()?;
+    ensure!(bytes.len() <= MAX_OUTPUT && !bytes.contains(&0), "invalid database stage");
+    Ok(bytes)
+}
+
+fn unseal(bytes: &[u8]) -> Result<Table> {
+    let line = bytes.iter().position(|&ch| ch == b'\n').context("invalid database stage")?;
+    let columns: Vec<Option<DbColumnSpec>> = serde_json::from_slice(&bytes[..line])?;
+    let mut reader = csv::Reader::from_reader(&bytes[line + 1..]);
+    let mut data = Table::new(&reader.headers()?.iter().collect::<Vec<_>>())?;
+    ensure!(data.col_count() == columns.len(), "invalid database stage");
+    data.set_columns(columns);
+    for record in reader.records() {
+        data.push_row(&record?.iter().collect::<Vec<_>>())?;
+    }
+    Ok(data)
+}
+
+fn source_table(result: DbQueryResult, limit: usize, cancel: &CancelFlag) -> Result<Table> {
+    ensure!(result.rows.len() <= limit, "database source exceeds row limit");
+    let mut table = Table::new(&result.columns)?;
+    ensure!(result.specs.len() == table.col_count() && table.headers() == result.columns,
+            "invalid source columns");
+    table.set_columns(result.specs.into_iter().map(Some).collect());
+    for row in result.rows {
+        cancel.check()?;
+        table.push_row(&row)?;
+    }
+    Ok(table)
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SourcePin {
+    release: String,
+    profile: String,
+    content: String,
+}
+
+fn snapshot(
+    store: &Store, job: &Claim, step: &Step, profile: &DbProfile, profile_hash: String,
+    cancel: &CancelFlag,
+) -> Result<(Table, String)> {
+    let dir = store.root.join("snapshots").join(&job.run_id);
+    let path = dir.join("source.rows");
+    let manifest = dir.join("source.json");
+    require_local(&path)?;
+    require_local(&manifest)?;
+    let (query, limit) = policy::source_slice(&step.values).map_err(anyhow::Error::msg)?;
+    if manifest.try_exists()? {
+        let pin: SourcePin = load(&manifest)?;
+        let bytes = read_limited(&path, MAX_OUTPUT)?;
+        ensure!(pin.release == job.digest && pin.profile == profile_hash && pin.content == sha(&bytes),
+                "database snapshot changed");
+        return Ok((unseal(&bytes)?, pin.content));
+    }
+    ensure!(job.attempt == 1 && !path.try_exists()?, "missing previous database snapshot");
+    let data = transaction(profile, store.cfg.timeout_seconds, true, cancel, |conn| {
+        let sql_text = format!("SELECT * FROM (\n{query}\n) AS pc_source LIMIT {}", limit + 1);
+        let result = sql(conn.query(&sql_text, &[], limit + 1, cancel))?;
+        source_table(result, limit, cancel)
+    })?;
+    let bytes = seal(&data)?;
+    let content = sha(&bytes);
+    write(&path, &bytes, false)?;
+    save(&manifest, &SourcePin { release: job.digest.clone(), profile: profile_hash, content: content.clone() }, false)?;
+    Ok((data, content))
+}
+
+fn destination(output: &str) -> Result<(&str, String)> {
+    let (name, target) = output.strip_prefix("db:").and_then(|s| s.split_once('/')).context("invalid output")?;
+    check_name(name)?;
+    policy::check_target(target).map_err(anyhow::Error::msg)?;
+    let quoted = quote_identifier(PG, target);
+    Ok((name, if target.contains('.') { quoted } else { format!("public.{quoted}") }))
+}
+
+fn identity(conn: &mut dyn DbConn, target: &str, cancel: &CancelFlag) -> Result<(String, u32)> {
+    // Only durable, ordinary tables. The DBA provisions the private receipt
+    // schema; no job can install or change it.
+    let result = sql(conn.query(
+        "SELECT i.installation_id::text, c.oid::text
+         FROM pipecraft.installation AS i CROSS JOIN pg_catalog.pg_class AS c
+         WHERE c.oid = pg_catalog.to_regclass(?) AND c.relkind = 'r' AND c.relpersistence = 'p'
+         AND has_table_privilege(c.oid, 'INSERT')
+         AND has_table_privilege('pipecraft.receipts', 'INSERT')
+         AND has_table_privilege('pipecraft.progress', 'INSERT')",
+        &[DbParam::Text(target.into())], 2, cancel))?;
+    ensure!(result.rows.len() == 1 && result.rows[0].len() == 2, "invalid database target");
+    Ok((result.rows[0][0].clone(), result.rows[0][1].parse()?))
+}
+
+fn validate_schema(conn: &mut dyn DbConn, target: &str, data: &Table, cancel: &CancelFlag) -> Result<Vec<bool>> {
+    let desc = sql(conn.query(&format!("SELECT * FROM {target} WHERE false"), &[], 0, cancel))?;
+    let mut cols = TargetColumns::new(PG);
+    for (name, ty) in desc.columns.into_iter().zip(desc.specs) {
+        cols.insert(&name, ty).map_err(|_| anyhow::anyhow!("ambiguous target column"))?;
+    }
+    let report = compare_schema(PG, target, data.headers(), data.columns(), Some(&cols), "Show error")?;
+    ensure!(report.error().is_none(), "incompatible database schema");
+    Ok(report.columns.iter().enumerate().map(|(i, col)| {
+        col.native_scalar && data.column_spec(i).is_some_and(|ty| ty.is_scalar())
+    }).collect())
+}
+
+pub fn stage(
+    store: &Store, job: &Claim, project: &Project, workspace: &Workspace, output: &str, cancel: &CancelFlag,
+) -> Result<Staged> {
+    let mut reader = None;
+    let mut source = None;
+    let dir = store.root.join("snapshots").join(&job.run_id);
+    let mut snapshot_sha256 = sha(&read_limited(&dir.join("snapshot.json"), 64 * 1024)?);
+    if let Some(step) = project.steps.iter().find(|s| s.id == "dbInput") {
+        let (profile, profile_hash) = binding(store, &step.values[0])?;
+        let (data, hash) = snapshot(store, job, step, &profile, profile_hash, cancel)?;
+        reader = Some(profile.username);
+        source = Some(data);
+        snapshot_sha256 = sha(format!("{snapshot_sha256}:{hash}").as_bytes());
+    }
+    let (result, table) = stage_database_project(workspace, project, source, cancel)?;
+    let rejected = result.rejected.values().map(|s| s.total_rows as u64).sum();
+    let rows_at = |i: usize| -> Result<u64> {
+        Ok(result.frames[i].as_ref().context("missing result")?.total_rows as u64)
+    };
+    if let Some(table) = table {
+        ensure!(result.exported_files.is_empty(), "unexpected file writer");
+        let step = project.steps.iter().find(|s| s.id == "dbOutput").context("missing database target")?;
+        let (name, target) = destination(output)?;
+        let (profile, profile_sha256) = binding(store, name)?;
+        ensure!(reader.as_ref() != Some(&profile.username), "use distinct database identities");
+        let (installation, relation) = transaction(&profile, store.cfg.timeout_seconds, true, cancel, |conn| {
+            let identity = identity(conn, &target, cancel)?;
+            validate_schema(conn, &target, &table, cancel)?;
+            ensure!(evidence(conn, job, output, cancel)?.is_none(), "run already has remote evidence");
+            Ok(identity)
+        })?;
+        let mut source_rows = 0;
+        for (idx, step) in project.steps.iter().enumerate() {
+            if matches!(step.id.as_str(), "dbInput" | "sample" | "generate" | "read") {
+                source_rows += rows_at(idx)?;
+            }
+        }
+        let proof = Proof {
+            profile_sha256, installation, relation, snapshot_sha256, source_rows,
+            batch: step.values[3].parse()?,
+        };
+        Ok(Staged { counts: Counts { rows: table.row_count() as u64, rejected }, bytes: seal(&table)?, proof: Some(proof) })
+    } else {
+        ensure!(result.exported_files == [output], "unapproved output");
+        let idx = project.steps.iter().position(|s| s.id == "write").context("missing writer")?;
+        let counts = Counts { rows: rows_at(idx)?, rejected };
+        let bytes = read_limited(&workspace.output_dir().join(output), MAX_OUTPUT)?;
+        verify_csv(&bytes, counts.rows)?;
+        Ok(Staged { counts, bytes, proof: None })
+    }
+}
+
+// FULL JOIN also detects a missing receipt with orphaned progress after an
+// inconsistent restore. Partial evidence must never authorize another insert.
+fn evidence(conn: &mut dyn DbConn, job: &Claim, output: &str, cancel: &CancelFlag) -> Result<Option<Vec<String>>> {
+    let mut rows = sql(conn.query(
+        "SELECT r.release_sha256, r.output_sha256, r.row_count::text, r.binding,
+                p.snapshot_sha256, p.source_rows::text
+         FROM pipecraft.receipts AS r FULL JOIN pipecraft.progress AS p USING (run_id, output_id)
+         WHERE run_id = ? AND output_id = ?",
+        &[DbParam::Text(job.run_id.clone()), DbParam::Text(output.into())], 2, cancel))?.rows;
+    ensure!(rows.len() <= 1, "duplicate publication evidence");
+    Ok(rows.pop())
+}
+
+fn insert_rows(
+    conn: &mut dyn DbConn, target: &str, table: &Table, batch: usize, cancel: &CancelFlag,
+) -> Result<()> {
+    let blank_is_null = validate_schema(conn, target, table, cancel)?;
+    let columns: Vec<_> = table.headers().iter().map(|h| quote_single(PG, h)).collect();
+    let prefix = format!("WITH pc_written AS (INSERT INTO {target} ({}) VALUES ", columns.join(", "));
+    let mut row = 0;
+    while row < table.row_count() {
+        let mut statement = prefix.clone();
+        let first = row;
+        while row < table.row_count() && row - first < batch.min(1000) {
+            if row != first {
+                if statement.len() >= 1_000_000 { break; }
+                statement.push(',');
+            }
+            statement.push('(');
+            for (i, is_null) in blank_is_null.iter().enumerate() {
+                if i > 0 { statement.push(','); }
+                let cell = table.cell(row, i);
+                format_pg_literal(&mut statement, cell, *is_null && cell.is_empty())?;
+            }
+            statement.push(')');
+            row += 1;
+        }
+        // SQLRowCount is driver-dependent. RETURNING also detects suppressed
+        // rows, for example a trigger that returned NULL.
+        statement.push_str(" RETURNING 1) SELECT count(*)::text FROM pc_written");
+        let inserted = sql(conn.query(&statement, &[], 2, cancel))?;
+        ensure!(inserted.rows == [[(row - first).to_string()]], "database insert count mismatch");
+    }
+    Ok(())
+}
+
+pub struct Publication<'a> {
+    pub job: &'a Claim,
+    pub output: &'a str,
+    pub hash: &'a str,
+    pub rows: u64,
+    pub proof: &'a Proof,
+}
+
+impl Publication<'_> {
+    fn expected(&self) -> [String; 6] {
+        [
+            self.job.digest.clone(), self.hash.to_owned(), self.rows.to_string(),
+            self.job.binding.clone(), self.proof.snapshot_sha256.clone(), self.proof.source_rows.to_string(),
+        ]
+    }
+
+    /// A seal may be supplied only for a confirmed grant with no local receipt.
+    /// A published attempt is verification-only, including after DB restores.
+    pub fn reconcile(&self, store: &Store, seal: Option<&std::path::Path>) -> Result<()> {
+        let cancel = CancelFlag::new();
+        let proof = self.proof;
+        ensure!(store.cfg.allow_db && (1..=10_000).contains(&proof.batch), "unsupported publication");
+        let (name, target) = destination(self.output)?;
+        let (profile, hash) = binding(store, name)?;
+        ensure!(proof.profile_sha256 == hash, "database binding changed");
+        transaction(&profile, store.cfg.timeout_seconds, seal.is_none(), &cancel, |conn| {
+            let (installation, relation) = identity(conn, &target, &cancel)?;
+            ensure!(proof.installation == installation && proof.relation == relation, "database target changed");
+            let job = self.job;
+            let expected = self.expected();
+            if let Some(found) = evidence(conn, job, self.output, &cancel)? {
+                ensure!(found == expected, "conflicting database receipt");
+                return Ok(());
+            }
+            let bytes = read_limited(seal.context("missing database receipt")?, MAX_OUTPUT)?;
+            ensure!(sha(&bytes) == self.hash, "sealed database rows changed");
+            let table = unseal(&bytes)?;
+            ensure!(table.row_count() as u64 == self.rows, "sealed database row count mismatch");
+            let text = |s: &str| DbParam::Text(s.into());
+            // The primary key serializes conflicting publishers before the
+            // first target row is inserted. Any subsequent error rolls it back.
+            sql(conn.execute(
+                "INSERT INTO pipecraft.receipts
+                 (run_id, output_id, release_sha256, output_sha256, row_count, binding)
+                 VALUES (?, ?, ?, ?, CAST(? AS bigint), ?)",
+                &[text(&job.run_id), text(self.output), text(&job.digest), text(self.hash),
+                  text(&self.rows.to_string()), text(&job.binding)], &cancel))?;
+            insert_rows(conn, &target, &table, proof.batch, &cancel)?;
+            sql(conn.execute(
+                "INSERT INTO pipecraft.progress (run_id, output_id, snapshot_sha256, source_rows)
+                 VALUES (?, ?, ?, CAST(? AS bigint))",
+                &[text(&job.run_id), text(self.output), text(&proof.snapshot_sha256),
+                  text(&proof.source_rows.to_string())], &cancel))?;
+            let found = evidence(conn, job, self.output, &cancel)?.context("missing database receipt")?;
+            ensure!(found == expected, "incomplete database receipt");
+            Ok(())
+        })
+    }
+}

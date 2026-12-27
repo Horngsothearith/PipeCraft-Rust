@@ -1,0 +1,43 @@
+[Unit]
+Description=PipeCraft enterprise batch agent
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/pipecraft-agent/trust/ca.pem
+ConditionPathExists=/var/lib/pipecraft-agent/trust/client.pem
+ConditionPathExists=/var/lib/pipecraft-agent/trust/release.pub
+ConditionPathExists=/var/lib/pipecraft-agent/trust/approval.pub
+
+[Service]
+Type=simple
+User=pipecraft-agent
+Group=pipecraft-agent
+WorkingDirectory=/var/lib/pipecraft-agent
+ExecStart=/opt/pipecraft-agent/pipecraft-agent serve --config /var/lib/pipecraft-agent/agent.json
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Keep sealed/ and output/ on one mount for atomic rename.
+ReadWritePaths=/var/lib/pipecraft-agent
+ReadOnlyPaths=/var/lib/pipecraft-agent/agent.json /var/lib/pipecraft-agent/volume.id
+ReadOnlyPaths=/var/lib/pipecraft-agent/trust /var/lib/pipecraft-agent/registry /var/lib/pipecraft-agent/input
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+LimitCORE=0
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

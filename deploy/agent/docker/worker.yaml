@@ -1,0 +1,25 @@
+# Shared by the local stack and the standalone worker.
+services:
+  agent:
+    platform: linux/amd64
+    build:
+      context: ../../..
+      dockerfile: deploy/agent/docker/Dockerfile
+      target: agent
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    volumes:
+      - agent-data:/state
+    # Only become live after sandbox preflight and exec. Enrollment is checked in Control Center.
+    healthcheck:
+      test: [CMD, grep, -qx, pipecraft-agent, /proc/1/comm]
+      start_period: 10s
+      start_interval: 1s
+      interval: 15s
+      timeout: 3s
+      retries: 3

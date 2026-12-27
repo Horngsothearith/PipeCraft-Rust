@@ -1,0 +1,33 @@
+# Standalone PipeCraft Private Registry (mTLS HTTPS).
+# Supply ./tls/{ca.pem,server.pem,server.key} readable by UID 10001, then enroll
+# separate CI, approver, and agent leaf certificates before starting.
+name: pipecraft-registry
+
+services:
+  registry:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: deploy/agent/docker/Dockerfile
+      target: registry
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    volumes:
+      - registry-data:/registry
+      - ${PIPECRAFT_REGISTRY_TLS_DIR:-./tls}:/tls:ro
+    ports:
+      - "127.0.0.1:${PIPECRAFT_REGISTRY_PORT:-9444}:9444"
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 9444), 2).close()"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  registry-data:

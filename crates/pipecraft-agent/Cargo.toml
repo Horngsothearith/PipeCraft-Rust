@@ -1,0 +1,35 @@
+[package]
+name = "pipecraft-agent"
+version.workspace = true
+edition.workspace = true
+default-run = "pipecraft-agent"
+
+[[bin]]
+name = "pipecraft-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "pipecraft-runner"
+path = "src/runner.rs"
+
+[dependencies]
+pipecraft-core = { path = "../pipecraft-core" }
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ring = "0.17.14"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots"] }
+csv = "1.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Services", "Win32_System_Console",
+    "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+] }

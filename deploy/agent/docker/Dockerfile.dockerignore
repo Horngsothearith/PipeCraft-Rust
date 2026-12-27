@@ -1,0 +1,24 @@
+# Only public build inputs. Never send workspaces, operator files or state to BuildKit.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/pipecraft-app/Cargo.toml
+!crates/pipecraft-core/Cargo.toml
+!crates/pipecraft-core/src/**
+!crates/pipecraft-core/assets/Reference.tsv
+!crates/pipecraft-agent/Cargo.toml
+!crates/pipecraft-agent/src/**
+!crates/pipecraft-agent/fixtures/**
+!bin/pipecraft-agent
+!bin/pipecraft-runner
+!tools/agent-control/control.py
+!tools/agent-control/control_center.py
+!tools/agent-control/postgres_ledger.py
+!tools/agent-control/requirements-postgres.txt
+!deploy/agent/docker/enterprise_private.py
+!deploy/agent/docker/enterprise_control.py
+!tools/agent-control/ui/index.html
+!tools/agent-control/ui/styles.css
+!tools/agent-control/ui/app.js
+!deploy/agent/docker/setup.py
+!deploy/agent/docker/worker.sh

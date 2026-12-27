@@ -1,0 +1,8 @@
+{
+  "name": "pipecraft-control-browser-tests",
+  "private": true,
+  "dependencies": {
+    "axe-core": "https://registry.npmjs.org/axe-core/-/axe-core-4.11.0.tgz",
+    "playwright-core": "https://registry.npmjs.org/playwright-core/-/playwright-core-1.63.0.tgz"
+  }
+}
