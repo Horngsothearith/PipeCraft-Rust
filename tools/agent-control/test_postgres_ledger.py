@@ -699,3 +699,116 @@ class PostgresLedgerTests(unittest.TestCase):
             db.execute("UPDATE studio_configs SET config_json=?", (json.dumps({**blocked[0], **blocked[1]}),))
         self.assertNotIn(marker, json.dumps(self.console.get_studio_config(principal)))
         self.assertNotIn(marker, json.dumps(self.console.list_logs()))
+
+    def test_authority_api_release_revoke_ha_ready_and_health_prometheus(self):
+        import importlib.util
+
+        authority_id = secrets.token_hex(16)
+        self.tls_config()
+        with patch.dict(os.environ, PIPECRAFT_PRODUCTION="1", PIPECRAFT_AUTHORITY_ID=authority_id):
+            self.command("init-ledger")
+            self.provision()
+            token = secrets.token_hex(20)
+            sessions = control_center.SessionStore(hashlib.sha256(token.encode()).hexdigest())
+            server = control_center.ControlCenterServer(("127.0.0.1", 0), self.console, sessions)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            ready_srv = control.ReadinessServer(("127.0.0.1", 0), self.restart(), cert_path=None)
+            ready_thread = threading.Thread(target=ready_srv.serve_forever, daemon=True)
+            ready_thread.start()
+            self.addCleanup(ready_thread.join, 5)
+            self.addCleanup(ready_srv.server_close)
+            self.addCleanup(ready_srv.shutdown)
+
+            def probe_ready():
+                conn = HTTPConnection(*ready_srv.server_address, timeout=5)
+                try:
+                    conn.request("GET", "/ready")
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read())
+                finally:
+                    conn.close()
+
+            auth = {}
+
+            def request(path, body=None, expected=200, headers_override=None):
+                conn = HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    headers = {"Content-Type": "application/json", **(auth if headers_override is None else headers_override)}
+                    conn.request("GET" if body is None else "POST", "/api/" + path,
+                                 None if body is None else json.dumps(body), headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    self.assertEqual(resp.status, expected, data)
+                    payload = json.loads(data)
+                    if path == "auth/login":
+                        auth["Cookie"] = resp.getheader("Set-Cookie").split(";")[0]
+                        auth["X-PipeCraft-CSRF"] = payload["csrf_token"]
+                    return payload
+                finally:
+                    conn.close()
+
+            # Ready when authority valid and not held
+            self.assertEqual(probe_ready(), (200, {"ready": True}))
+
+            # Check production_health.py db.authority fields and --prometheus export
+            health_path = Path(__file__).resolve().parents[2] / "deploy" / "agent" / "docker" / "production_health.py"
+            spec = importlib.util.spec_from_file_location("production_health_pg", health_path)
+            prod_health = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(prod_health)
+            with self.ledger.transaction() as (db, _):
+                self.assertFalse(db.authority["held"])
+                self.assertFalse(db.authority["restore_pending"])
+            with patch.object(control, "Ledger", return_value=self.restart()), \
+                 patch.object(prod_health, "_expires_within", return_value=False), \
+                 patch.object(prod_health.socket, "create_connection"):
+                hdata = prod_health.check("api")
+            self.assertTrue(hdata["ready"])
+            self.assertFalse(hdata["dispatch_held"])
+            self.assertFalse(hdata["restore_pending"])
+            prom = prod_health.format_prometheus(hdata)
+            self.assertIn('pipecraft_dispatch_held{role="api"} 0', prom)
+            self.assertIn('pipecraft_restore_pending{role="api"} 0', prom)
+
+            # Create named admin & viewer users
+            request("auth/login", dict(token=token))
+            admin_pw = secrets.token_hex(16)
+            viewer_pw = secrets.token_hex(16)
+            request("users", dict(username="ops_admin", role_id="admin", password=admin_pw))
+            request("users", dict(username="ops_viewer", role_id="viewer", password=viewer_pw))
+
+            # Authority status works while NOT held
+            st = request("authority")
+            self.assertTrue(st["production"])
+            self.assertFalse(st["held"])
+            self.assertFalse(st["restore_pending"])
+            self.assertEqual(st["pinned_volumes"], 2)
+            self.assertEqual(st["committing_runs"], 0)
+            self.assertEqual(st["expiring_approvals_7d"], 1)
+
+            # Sign in as named admin before hold, then confirm GET /api/authority STILL returns 200 while held
+            request("auth/login", dict(username="ops_admin", password=admin_pw))
+            self.command("hold-dispatch")
+            self.assertEqual(probe_ready(), (503, {"ready": False}))
+            held_st = request("authority")
+            self.assertTrue(held_st["held"])
+            self.assertFalse(held_st["restore_pending"])
+            self.command("resume-dispatch", "--reconciled")
+            self.assertEqual(probe_ready(), (200, {"ready": True}))
+
+            # POST /api/releases/revoke checks CSRF, permission, 404, disables catalog row, logs event
+            revoke_body = dict(tenant="demo", environment="qa", pool="default", binding="v1", release_id="r1")
+            request("releases/revoke", revoke_body, expected=403, headers_override={"Cookie": auth["Cookie"]})
+            request("auth/login", dict(username="ops_viewer", password=viewer_pw))
+            request("releases/revoke", revoke_body, expected=403)
+            request("auth/login", dict(username="ops_admin", password=admin_pw))
+            request("releases/revoke", dict(revoke_body, release_id="missing"), expected=404)
+            res = request("releases/revoke", revoke_body)
+            self.assertEqual(res, {"revoked": True, "release_id": "r1", "binding": "v1"})
+            self.assertEqual(len(self.console.list_events(action="release_revoked")["events"]), 1)
+            rel_rows = request("releases")["releases"]
+            self.assertEqual(rel_rows[0]["enabled"], 0)

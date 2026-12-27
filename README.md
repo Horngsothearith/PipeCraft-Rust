@@ -4,7 +4,7 @@ Native Rust port of **PipeCraft Studio** — single standalone 64-bit Windows ex
 
 ## Run the production control plane
 
-Use [compose.production.yaml](compose.production.yaml) with an externally managed PostgreSQL primary/replica (verified TLS), separate [private registry](tools/agent-control/PRIVATE_REGISTRY.md) (`compose.registry.yaml`), and [native worker services](deploy/agent/README.md). It runs two stateless API replicas behind HAProxy TCP mTLS pass-through on port 443 and a named-user-only Control Center console (`PIPECRAFT_PRODUCTION=1`). Follow the [PostgreSQL control plane](tools/agent-control/POSTGRES.md), [database pool](deploy/agent/DATABASE.md), and [system map review](SYSTEM-MAP-REVIEW.md) guides before cutover.
+Use [compose.production.yaml](compose.production.yaml) with an externally managed PostgreSQL primary/replica (verified TLS, templates and runbook in [deploy/agent/postgres-ha/RUNBOOK.md](deploy/agent/postgres-ha/RUNBOOK.md)), separate [private registry](tools/agent-control/PRIVATE_REGISTRY.md) (`compose.registry.yaml`), and [native worker services](deploy/agent/README.md). It runs two stateless API replicas behind HAProxy TCP mTLS pass-through on port 443 (with active HTTP `/ready` checks on port `9445`, Prometheus metrics, and opt-in SIEM JSON audit output) and a named-user-only Control Center console (`PIPECRAFT_PRODUCTION=1`). Follow the [PostgreSQL control plane](tools/agent-control/POSTGRES.md), [database pool](deploy/agent/DATABASE.md), and [system map review](SYSTEM-MAP-REVIEW.md) guides; use [audit_legacy.py](tools/agent-control/audit_legacy.py), [backup_restore.py](tools/agent-control/backup_restore.py), and [cutover_check.py](tools/agent-control/cutover_check.py) for secret auditing, backups/restores, and cutover gating.
 
 ## Run the self-managed enterprise pilot
 
@@ -63,9 +63,10 @@ cargo run --release -p pipecraft-core --example bench
 
 Run the qualification suites in disposable environments:
 
-- `python -B tools/agent-control/e2e_production.py` — HAProxy + 2 APIs, synchronous TLS PostgreSQL 16 replication, registry outage recovery and standby promotion with an outstanding permit.
-- `python -B tools/agent-control/e2e_linux_service.py` — `systemd-analyze verify`, `install-linux.sh --check --allow-db`, `service-check`, interrupted-grant recovery and clean restarts under `pipecraft-agent`.
-- `python -B tools/agent-control/e2e_postgres_publication.py` — PostgreSQL append and keyed upsert permissions, drift, rollback and replay.
+- `python -B tools/agent-control/e2e_production.py` — HAProxy + 2 APIs with active `/ready` checks, synchronous TLS PostgreSQL 16 replication, registry health/outage recovery, standby promotion, Prometheus metrics, and release revocation.
+- `python -B tools/agent-control/e2e_stress_and_faults.py` — 24 concurrent runs across 4 native workers + mid-burst drain + 6 storage-loss/corruption drills.
+- `python -B tools/agent-control/e2e_linux_service.py` — `systemd-analyze verify`, `install-linux.sh --check --allow-db` and `--check --upgrade`, `service-check`, interrupted-grant recovery and clean restarts under `pipecraft-agent`.
+- `python -B tools/agent-control/e2e_postgres_publication.py` — PostgreSQL append, single-key and composite `(text, uuid)` upsert permissions, drift, rollback, replay, and zero-downtime key rotation (`trust-keys`).
 - `python -B tools/agent-control/e2e_native_postgres.py` — native PostgreSQL Unicode ODBC driver with verified TLS and keyed rollback recovery.
 - `python -B tools/agent-control/e2e_compose.py --enterprise` — self-managed pilot scheduled export, restart and revocation (omit `--enterprise` for the SQLite development stack).
 

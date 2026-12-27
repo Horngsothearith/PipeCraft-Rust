@@ -47,11 +47,66 @@ pub struct Proof {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Upsert {
-    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keys: Vec<String>,
     constraint: String,
     constraint_oid: u32,
     index_oid: u32,
-    key_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    key_types: Vec<String>,
+}
+
+impl Upsert {
+    fn new(
+        key_names: Vec<String>,
+        key_types: Vec<String>,
+        constraint: String,
+        constraint_oid: u32,
+        index_oid: u32,
+    ) -> Self {
+        if key_names.len() == 1 {
+            Self {
+                key: key_names.into_iter().next(),
+                keys: Vec::new(),
+                constraint,
+                constraint_oid,
+                index_oid,
+                key_type: key_types.into_iter().next(),
+                key_types: Vec::new(),
+            }
+        } else {
+            Self {
+                key: None,
+                keys: key_names,
+                constraint,
+                constraint_oid,
+                index_oid,
+                key_type: None,
+                key_types,
+            }
+        }
+    }
+
+    fn key_names(&self) -> Vec<&str> {
+        if let Some(k) = &self.key {
+            vec![k.as_str()]
+        } else {
+            self.keys.iter().map(String::as_str).collect()
+        }
+    }
+
+    #[cfg(test)]
+    fn key_types(&self) -> Vec<&str> {
+        if let Some(t) = &self.key_type {
+            vec![t.as_str()]
+        } else {
+            self.key_types.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 pub struct Staged {
@@ -374,25 +429,123 @@ fn identity(conn: &mut dyn DbConn, target: &str, cancel: &CancelFlag) -> Result<
     Ok((result.rows[0][0].clone(), result.rows[0][1].parse()?))
 }
 
-// Limit keys to exact integer types so the worker can reject equivalent input
-// values (e.g. 003 and 3) across all batches before asking for a permit.
-fn check_key_values(data: &Table, key: &str, key_type: &str) -> Result<()> {
-    let index = data
-        .headers()
-        .iter()
-        .position(|name| name == key)
-        .context("missing upsert key")?;
-    ensure!(data.col_count() > 1, "missing upsert values");
-    let mut seen = HashSet::with_capacity(data.row_count());
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn canonicalize_key_cell(raw: &str, key_type: &str, typmod: i32) -> Result<String> {
+    match key_type {
+        "int2" | "int4" | "int8" => {
+            let value = raw.parse::<i64>().context("invalid upsert key")?;
+            let valid = match key_type {
+                "int2" => i16::try_from(value).is_ok(),
+                "int4" => i32::try_from(value).is_ok(),
+                "int8" => true,
+                _ => false,
+            };
+            ensure!(valid, "invalid upsert key");
+            Ok(value.to_string())
+        }
+        "uuid" => {
+            let bytes = raw.as_bytes();
+            let valid = match bytes.len() {
+                36 => {
+                    bytes[8] == b'-'
+                        && bytes[13] == b'-'
+                        && bytes[18] == b'-'
+                        && bytes[23] == b'-'
+                        && bytes.iter().enumerate().all(|(i, b)| {
+                            matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit()
+                        })
+                }
+                32 => bytes.iter().all(u8::is_ascii_hexdigit),
+                _ => false,
+            };
+            ensure!(valid, "invalid upsert key");
+            Ok(bytes
+                .iter()
+                .filter(|&&b| b != b'-')
+                .map(|b| (b.to_ascii_lowercase()) as char)
+                .collect())
+        }
+        "text" | "varchar" | "bpchar" => {
+            ensure!(!raw.is_empty(), "invalid upsert key");
+            if typmod > 4 && matches!(key_type, "varchar" | "bpchar") {
+                let max_chars = (typmod - 4) as usize;
+                ensure!(raw.chars().count() <= max_chars, "invalid upsert key");
+            }
+            if key_type == "bpchar" {
+                Ok(raw.trim_end_matches(' ').to_owned())
+            } else {
+                Ok(raw.to_owned())
+            }
+        }
+        "date" => {
+            let b = raw.as_bytes();
+            ensure!(
+                b.len() == 10
+                    && b[4] == b'-'
+                    && b[7] == b'-'
+                    && b.iter()
+                        .enumerate()
+                        .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit()),
+                "invalid upsert key"
+            );
+            let year: u32 = raw[0..4].parse().context("invalid upsert key")?;
+            let month: u32 = raw[5..7].parse().context("invalid upsert key")?;
+            let day: u32 = raw[8..10].parse().context("invalid upsert key")?;
+            let max_day = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if is_leap_year(year) => 29,
+                2 => 28,
+                _ => 0,
+            };
+            ensure!(
+                (1..=9999).contains(&year) && (1..=max_day).contains(&day),
+                "invalid upsert key"
+            );
+            Ok(raw.to_owned())
+        }
+        _ => anyhow::bail!("unsupported upsert key type"),
+    }
+}
+
+// Validate and canonicalize every scalar or composite key tuple across all rows
+// before asking for a permit (catching e.g. 003 vs 3, UUID case/hyphen variants,
+// bpchar trailing-space equivalence, varchar/bpchar length overflow, invalid dates).
+fn check_key_values(
+    data: &Table,
+    key_names: &[&str],
+    key_types: &[&str],
+    key_typmods: &[i32],
+) -> Result<()> {
+    ensure!(
+        !key_names.is_empty()
+            && key_names.len() == key_types.len()
+            && key_names.len() == key_typmods.len(),
+        "invalid key metadata"
+    );
+    let mut indices = Vec::with_capacity(key_names.len());
+    for key in key_names {
+        let index = data
+            .headers()
+            .iter()
+            .position(|name| name == key)
+            .context("missing upsert key")?;
+        ensure!(!indices.contains(&index), "duplicate upsert key column");
+        indices.push(index);
+    }
+    ensure!(data.col_count() > key_names.len(), "missing upsert values");
+    let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(data.row_count());
     for row in 0..data.row_count() {
-        let value = data.cell(row, index).parse::<i64>().context("invalid upsert key")?;
-        let valid = match key_type {
-            "int2" => i16::try_from(value).is_ok(),
-            "int4" => i32::try_from(value).is_ok(),
-            "int8" => true,
-            _ => false,
-        };
-        ensure!(valid && seen.insert(value), "invalid or duplicate upsert key");
+        let mut tuple = Vec::with_capacity(indices.len());
+        for ((&index, &key_type), &typmod) in
+            indices.iter().zip(key_types.iter()).zip(key_typmods.iter())
+        {
+            tuple.push(canonicalize_key_cell(data.cell(row, index), key_type, typmod)?);
+        }
+        ensure!(seen.insert(tuple), "invalid or duplicate upsert key");
     }
     Ok(())
 }
@@ -400,42 +553,108 @@ fn check_key_values(data: &Table, key: &str, key_type: &str) -> Result<()> {
 fn upsert_policy(
     conn: &mut dyn DbConn,
     target: &str,
-    key: &str,
+    keys: &[&str],
     data: &Table,
     cancel: &CancelFlag,
 ) -> Result<Upsert> {
-    policy::check_key(key).map_err(anyhow::Error::msg)?;
-    let rows = sql(conn.query(
-        "SELECT u.conname::text, u.oid::text, u.conindid::text, t.typname::text
+    let normalized = policy::parse_keys(&keys.join(",")).map_err(anyhow::Error::msg)?;
+    ensure!(
+        normalized.len() == keys.len()
+            && normalized
+                .iter()
+                .zip(keys.iter())
+                .all(|(parsed, raw)| parsed == raw),
+        "invalid upsert key list"
+    );
+    let placeholders = vec!["?"; keys.len()].join(", ");
+    let query = format!(
+        "SELECT u.conname::text, u.oid::text, u.conindid::text,
+                a.attname::text, t.typname::text, a.atttypmod::text
          FROM pg_catalog.pg_constraint u
-         JOIN pg_catalog.pg_index i ON i.indexrelid = u.conindid
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = u.conrelid AND u.conkey = ARRAY[a.attnum]
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = u.conrelid AND a.attnum = ANY(u.conkey)
          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-         WHERE u.conrelid = pg_catalog.to_regclass(?) AND a.attname = ?
-         AND u.contype IN ('p', 'u') AND u.convalidated AND NOT u.condeferrable
-         AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
-         AND i.indpred IS NULL AND i.indexprs IS NULL
-         AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity = ''
-         AND t.oid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
-         AND NOT has_column_privilege(u.conrelid, a.attnum, 'UPDATE')
-         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute col
-                         WHERE col.attrelid = u.conrelid AND col.attnum > 0 AND NOT col.attisdropped
-                         AND col.attnum <> a.attnum AND NOT has_column_privilege(u.conrelid, col.attnum, 'UPDATE'))
-         ORDER BY u.contype, u.oid LIMIT 1",
-        &[DbParam::Text(target.to_owned()), DbParam::Text(key.to_owned())],
-        1,
-        cancel,
-    ))?.rows;
-    let info = rows.first().context("invalid upsert key constraint or privileges")?;
-    ensure!(info.len() == 4, "invalid key metadata");
-    check_key_values(data, key, &info[3])?;
-    Ok(Upsert {
-        key: key.into(),
-        constraint: info[0].clone(),
-        constraint_oid: info[1].parse()?,
-        index_oid: info[2].parse()?,
-        key_type: info[3].clone(),
-    })
+         WHERE u.oid = (
+             SELECT c.oid
+             FROM pg_catalog.pg_constraint c
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid
+             WHERE c.conrelid = pg_catalog.to_regclass(?)
+               AND c.contype IN ('p', 'u') AND c.convalidated AND NOT c.condeferrable
+               AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+               AND i.indpred IS NULL AND i.indexprs IS NULL
+               AND array_length(c.conkey, 1) = CAST(? AS integer)
+               AND (
+                   SELECT count(*) FROM pg_catalog.pg_attribute k
+                   JOIN pg_catalog.pg_type kt ON kt.oid = k.atttypid
+                   WHERE k.attrelid = c.conrelid AND k.attnum = ANY(c.conkey)
+                     AND k.attname IN ({placeholders})
+                     AND k.attnotnull AND NOT k.attisdropped
+                     AND k.attgenerated = '' AND k.attidentity = ''
+                     AND kt.oid IN (
+                         'int2'::regtype, 'int4'::regtype, 'int8'::regtype,
+                         'uuid'::regtype, 'text'::regtype, 'varchar'::regtype,
+                         'bpchar'::regtype, 'date'::regtype
+                     )
+                     AND NOT has_column_privilege(c.conrelid, k.attnum, 'UPDATE')
+               ) = CAST(? AS integer)
+               AND EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_attribute col
+                   WHERE col.attrelid = c.conrelid AND col.attnum > 0 AND NOT col.attisdropped
+                     AND NOT (col.attnum = ANY(c.conkey))
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_attribute col
+                   WHERE col.attrelid = c.conrelid AND col.attnum > 0 AND NOT col.attisdropped
+                     AND NOT (col.attnum = ANY(c.conkey))
+                     AND NOT has_column_privilege(c.conrelid, col.attnum, 'UPDATE')
+               )
+             ORDER BY c.contype, c.oid
+             LIMIT 1
+         )
+         ORDER BY a.attname"
+    );
+    let mut params = Vec::with_capacity(keys.len() + 3);
+    params.push(DbParam::Text(target.to_owned()));
+    params.push(DbParam::Text(keys.len().to_string()));
+    for key in keys {
+        params.push(DbParam::Text((*key).to_owned()));
+    }
+    params.push(DbParam::Text(keys.len().to_string()));
+    let rows = sql(conn.query(&query, &params, keys.len() + 1, cancel))?.rows;
+    ensure!(
+        rows.len() == keys.len() && rows.iter().all(|r| r.len() == 6),
+        "invalid upsert key constraint or privileges"
+    );
+    let constraint = rows[0][0].clone();
+    let constraint_oid: u32 = rows[0][1].parse()?;
+    let index_oid: u32 = rows[0][2].parse()?;
+    ensure!(
+        rows.iter()
+            .all(|r| r[0] == constraint && r[1] == rows[0][1] && r[2] == rows[0][2]),
+        "invalid key metadata"
+    );
+    let mut by_col: BTreeMap<&str, (&str, i32)> = BTreeMap::new();
+    for row in &rows {
+        let typmod: i32 = row[5].parse()?;
+        by_col.insert(row[3].as_str(), (row[4].as_str(), typmod));
+    }
+    let mut key_names = Vec::with_capacity(keys.len());
+    let mut key_types = Vec::with_capacity(keys.len());
+    let mut key_typmods = Vec::with_capacity(keys.len());
+    for &key in keys {
+        let &(ty, typmod) = by_col.get(key).context("invalid key metadata")?;
+        key_names.push(key.to_owned());
+        key_types.push(ty.to_owned());
+        key_typmods.push(typmod);
+    }
+    let type_refs: Vec<&str> = key_types.iter().map(String::as_str).collect();
+    check_key_values(data, keys, &type_refs, &key_typmods)?;
+    Ok(Upsert::new(
+        key_names,
+        key_types,
+        constraint,
+        constraint_oid,
+        index_oid,
+    ))
 }
 
 fn validate_schema(
@@ -580,7 +799,10 @@ pub fn stage(
                         store.cfg.uses_private_registry() && store.cfg.endpoint.is_some(),
                         "upsert requires a private worker with a control endpoint"
                     );
-                    Some(upsert_policy(conn, &target, &step.values[5], &table, cancel)?)
+                    let parsed_keys =
+                        policy::parse_keys(&step.values[5]).map_err(anyhow::Error::msg)?;
+                    let key_refs: Vec<&str> = parsed_keys.iter().map(String::as_str).collect();
+                    Some(upsert_policy(conn, &target, &key_refs, &table, cancel)?)
                 } else {
                     ensure!(step.values[2] == "Append rows", "unsupported database action");
                     None
@@ -671,17 +893,20 @@ fn insert_rows(
     cancel: &CancelFlag,
 ) -> Result<()> {
     let conflict = if let Some(op) = &proof.upsert {
-        let current = upsert_policy(conn, target, &op.key, table, cancel)?;
+        let key_names = op.key_names();
+        let current = upsert_policy(conn, target, &key_names, table, cancel)?;
         ensure!(&current == op, "upsert key constraint changed");
+        let key_set: HashSet<&str> = key_names.into_iter().collect();
         let assignments: Vec<_> = table
             .headers()
             .iter()
-            .filter(|h| *h != &op.key)
+            .filter(|h| !key_set.contains(h.as_str()))
             .map(|h| {
                 let name = quote_single(PG, h);
                 format!("{name} = EXCLUDED.{name}")
             })
             .collect();
+        ensure!(!assignments.is_empty(), "missing upsert values");
         format!(
             " ON CONFLICT ON CONSTRAINT {} DO UPDATE SET {}",
             quote_single(PG, &op.constraint),
@@ -867,16 +1092,119 @@ mod tests {
         let mut rows = Table::new(&["id", "value"])?;
         rows.push_row(&["03", "a"])?;
         rows.push_row(&["-5", "b"])?;
-        assert!(check_key_values(&rows, "id", "int2").is_ok());
-        assert!(check_key_values(&rows, "ID", "int4").is_err());
+        assert!(check_key_values(&rows, &["id"], &["int2"], &[-1]).is_ok());
+        assert!(check_key_values(&rows, &["ID"], &["int4"], &[-1]).is_err());
         rows.push_row(&["65536", "c"])?;
-        assert!(check_key_values(&rows, "id", "int2").is_err());
-        assert!(check_key_values(&rows, "id", "int4").is_ok());
+        assert!(check_key_values(&rows, &["id"], &["int2"], &[-1]).is_err());
+        assert!(check_key_values(&rows, &["id"], &["int4"], &[-1]).is_ok());
         rows.push_row(&["3", "d"])?;
-        assert!(check_key_values(&rows, "id", "int8").is_err());
+        assert!(check_key_values(&rows, &["id"], &["int8"], &[-1]).is_err());
         let mut blanks = Table::new(&["id", "value"])?;
         blanks.push_row(&["", "a"])?;
-        assert!(check_key_values(&blanks, "id", "int8").is_err());
+        assert!(check_key_values(&blanks, &["id"], &["int8"], &[-1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_supports_composite_and_multi_type_keys_and_canonicalizes_uniqueness() -> Result<()> {
+        // Parse keys validation.
+        assert_eq!(
+            policy::parse_keys("tenant_id, order_id").unwrap(),
+            vec!["tenant_id", "order_id"]
+        );
+        for bad in [
+            "",
+            "id,",
+            ",id",
+            "id, ",
+            "id, ,code",
+            "id, id",
+            "public.id",
+            "a,b,c,d,e,f,g,h,i",
+        ] {
+            assert!(policy::parse_keys(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        // Single-key JSON compatibility vs composite-key JSON shape.
+        let single = Upsert::new(vec!["id".into()], vec!["int4".into()], "pk".into(), 1, 2);
+        let single_json = serde_json::to_value(&single)?;
+        assert_eq!(single_json["key"], "id");
+        assert_eq!(single_json["key_type"], "int4");
+        assert!(single_json.get("keys").is_none());
+        assert!(single_json.get("key_types").is_none());
+        assert_eq!(single.key_names(), vec!["id"]);
+        assert_eq!(single.key_types(), vec!["int4"]);
+
+        let composite = Upsert::new(
+            vec!["tenant_id".into(), "order_id".into()],
+            vec!["int4".into(), "uuid".into()],
+            "pk_comp".into(),
+            10,
+            20,
+        );
+        let comp_json = serde_json::to_value(&composite)?;
+        assert!(comp_json.get("key").is_none());
+        assert!(comp_json.get("key_type").is_none());
+        assert_eq!(comp_json["keys"], json!(["tenant_id", "order_id"]));
+        assert_eq!(comp_json["key_types"], json!(["int4", "uuid"]));
+        assert_eq!(composite.key_names(), vec!["tenant_id", "order_id"]);
+        assert_eq!(composite.key_types(), vec!["int4", "uuid"]);
+        assert_eq!(serde_json::from_value::<Upsert>(comp_json)?, composite);
+
+        // UUID canonicalization (hyphenated/unhyphenated/case equivalence).
+        let mut uuids = Table::new(&["k", "v"])?;
+        uuids.push_row(&["550E8400-E29B-41D4-A716-446655440000", "a"])?;
+        assert!(check_key_values(&uuids, &["k"], &["uuid"], &[-1]).is_ok());
+        uuids.push_row(&["550e8400e29b41d4a716446655440000", "b"])?;
+        assert!(check_key_values(&uuids, &["k"], &["uuid"], &[-1]).is_err());
+        let mut bad_uuid = Table::new(&["k", "v"])?;
+        bad_uuid.push_row(&["550e8400-e29b41d4-a716-446655440000", "a"])?;
+        assert!(check_key_values(&bad_uuid, &["k"], &["uuid"], &[-1]).is_err());
+
+        // text / varchar(N) / bpchar(N) rules.
+        let mut varchars = Table::new(&["k", "v"])?;
+        varchars.push_row(&["abc", "1"])?;
+        assert!(check_key_values(&varchars, &["k"], &["varchar"], &[7]).is_ok());
+        varchars.push_row(&["abcd", "2"])?;
+        assert!(check_key_values(&varchars, &["k"], &["varchar"], &[7]).is_err());
+
+        let mut bpchars = Table::new(&["k", "v"])?;
+        bpchars.push_row(&["abc", "1"])?;
+        bpchars.push_row(&["abc   ", "2"])?;
+        assert!(check_key_values(&bpchars, &["k"], &["bpchar"], &[10]).is_err());
+        let mut empty_text = Table::new(&["k", "v"])?;
+        empty_text.push_row(&["", "1"])?;
+        assert!(check_key_values(&empty_text, &["k"], &["text"], &[-1]).is_err());
+
+        // Date validation including leap years.
+        let mut dates = Table::new(&["d", "v"])?;
+        dates.push_row(&["2024-02-29", "leap"])?;
+        dates.push_row(&["2000-02-29", "century-leap"])?;
+        assert!(check_key_values(&dates, &["d"], &["date"], &[-1]).is_ok());
+        for bad_date in ["2023-02-29", "1900-02-29", "2024-13-01", "2024-04-31", "0000-01-01", "2024-2-9"] {
+            let mut t = Table::new(&["d", "v"])?;
+            t.push_row(&[bad_date, "x"])?;
+            assert!(
+                check_key_values(&t, &["d"], &["date"], &[-1]).is_err(),
+                "expected invalid date {bad_date}"
+            );
+        }
+
+        // Composite tuple uniqueness: (1, "a,b") vs (1, "a") must not collide,
+        // and duplicate ("01", "2024-02-29") vs ("1", "2024-02-29") must be caught.
+        let mut comp = Table::new(&["id", "dt", "code", "val"])?;
+        comp.push_row(&["01", "2024-02-29", "a,b", "v1"])?;
+        comp.push_row(&["01", "2024-02-29", "a", "v2"])?;
+        comp.push_row(&["02", "2024-02-29", "a,b", "v3"])?;
+        assert!(
+            check_key_values(&comp, &["id", "dt", "code"], &["int4", "date", "text"], &[-1, -1, -1])
+                .is_ok()
+        );
+        comp.push_row(&["1", "2024-02-29", "a,b", "dup"])?;
+        assert!(
+            check_key_values(&comp, &["id", "dt", "code"], &["int4", "date", "text"], &[-1, -1, -1])
+                .is_err()
+        );
         Ok(())
     }
 

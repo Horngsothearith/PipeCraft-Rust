@@ -468,11 +468,26 @@ impl Drop for Attributes {
     }
 }
 
+fn build_custom_env_block(entries: &[(String, std::ffi::OsString)]) -> Vec<u16> {
+    let mut sorted: Vec<(&str, &OsStr)> =
+        entries.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
+    sorted.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut env = Vec::new();
+    for (key, value) in sorted {
+        push_env_entry(&mut env, key, value);
+    }
+    if env.is_empty() {
+        env.push(0);
+    }
+    env.push(0);
+    env
+}
+
 pub(super) struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
-    _runner: RunnerCopy,
-    _sandbox: Sandbox,
+    _runner: Option<RunnerCopy>,
+    _sandbox: Option<Sandbox>,
 }
 
 impl Process {
@@ -598,8 +613,95 @@ pub(super) fn spawn(exe: &Path, attempt: &Path, memory: u64, _: u64) -> io::Resu
         Ok(Process {
             process: OwnedHandle::from_raw_handle(process.hProcess),
             job,
-            _runner: runner,
-            _sandbox: sandbox,
+            _runner: Some(runner),
+            _sandbox: Some(sandbox),
+        })
+    }
+}
+
+pub(super) fn spawn_db(
+    exe: &Path,
+    attempt: &Path,
+    args: &[std::ffi::OsString],
+    env_entries: &[(String, std::ffi::OsString)],
+    memory_mb: u64,
+    _timeout: u64,
+) -> io::Result<Process> {
+    // Cap inner db-stage job to 512..=1536 MiB so it always fits inside limit_service()'s 2 GiB cap.
+    let memory = memory_mb
+        .clamp(512, 1536)
+        .checked_mul(1024 * 1024)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+
+    // SAFETY: Handles are transferred to OwnedHandle immediately after creation.
+    // The child starts suspended and is assigned to its dedicated Job Object
+    // before ResumeThread runs, so no untrusted DB driver code runs uncontained.
+    unsafe {
+        let raw = CreateJobObjectW(null(), null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.JobMemoryLimit = memory as usize;
+        check(SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        ))?;
+
+        let mut info = STARTUPINFOW::default();
+        info.cb = size_of_val(&info) as u32;
+        let mut process = PROCESS_INFORMATION::default();
+        let mut cmdline = Vec::new();
+        push_quoted_arg(&mut cmdline, exe.as_os_str());
+        for arg in args {
+            cmdline.push(b' ' as u16);
+            push_quoted_arg(&mut cmdline, arg.as_os_str());
+        }
+        cmdline.push(0);
+        let env = build_custom_env_block(env_entries);
+        check(CreateProcessW(
+            wide(exe).as_ptr(),
+            cmdline.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env.as_ptr().cast(),
+            wide(attempt).as_ptr(),
+            &info,
+            &mut process,
+        ))
+        .map_err(|e| io::Error::other(format!("create db-stage process failed {e}")))?;
+        let proc_handle = OwnedHandle::from_raw_handle(process.hProcess);
+        let thread_handle = OwnedHandle::from_raw_handle(process.hThread);
+        if let Err(err) = check(AssignProcessToJobObject(
+            job.as_raw_handle(),
+            proc_handle.as_raw_handle(),
+        )) {
+            let _ = TerminateProcess(proc_handle.as_raw_handle(), 1);
+            let _ = WaitForSingleObject(proc_handle.as_raw_handle(), INFINITE);
+            return Err(io::Error::other(format!(
+                "assign db-stage job failed {err}"
+            )));
+        }
+        if ResumeThread(thread_handle.as_raw_handle()) == u32::MAX {
+            let err = io::Error::last_os_error();
+            let _ = TerminateProcess(proc_handle.as_raw_handle(), 1);
+            let _ = WaitForSingleObject(proc_handle.as_raw_handle(), INFINITE);
+            return Err(err);
+        }
+        Ok(Process {
+            process: proc_handle,
+            job,
+            _runner: None,
+            _sandbox: None,
         })
     }
 }

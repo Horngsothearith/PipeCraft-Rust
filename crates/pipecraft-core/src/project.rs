@@ -366,7 +366,7 @@ pub static COMPONENTS: &[ComponentDef] = &[
             f_choice("Action on table", &["Append rows", "Create table if missing", "Truncate and insert", UPSERT_BY_KEY]),
             f_text("Batch size", "500"),
             f_choice("On schema change", &["Show error", "Override"]),
-            f_text("Unique key column (private PostgreSQL worker)", ""),
+            f_text("Unique key column(s) (comma-separated, private PostgreSQL worker)", ""),
         ],
     },
 ];

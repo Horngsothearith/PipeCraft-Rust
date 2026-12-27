@@ -129,6 +129,84 @@ pub fn launch(exe: &Path, attempt: &Path, memory_mb: u64, timeout_secs: u64) -> 
         timeout: Duration::from_secs(timeout_secs),
     })
 }
+fn build_db_env(allowed_env: &[String]) -> Vec<(String, std::ffi::OsString)> {
+    let mut keys: Vec<String> = vec![
+        "PATH".into(),
+        "PGSSLROOTCERT".into(),
+        "ODBCINI".into(),
+        "ODBCSYSINI".into(),
+        "ODBCINSTINI".into(),
+        "PIPECRAFT_PRODUCTION".into(),
+    ];
+    #[cfg(target_os = "linux")]
+    keys.extend(["LD_LIBRARY_PATH", "HOME", "TMPDIR"].into_iter().map(String::from));
+    #[cfg(windows)]
+    keys.extend(["SystemRoot", "windir", "TEMP", "TMP"].into_iter().map(String::from));
+
+    let same_key = |a: &str, b: &str| {
+        #[cfg(windows)]
+        {
+            a.eq_ignore_ascii_case(b)
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    };
+
+    for raw in allowed_env {
+        let name = raw.trim();
+        if name.is_empty()
+            || name.contains(['=', '\0'])
+            || same_key(name, "RAYON_NUM_THREADS")
+            || keys.iter().any(|k| same_key(k, name))
+        {
+            continue;
+        }
+        keys.push(name.to_owned());
+    }
+
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some(value) = std::env::var_os(&key) {
+            out.push((key, value));
+        }
+    }
+    out.push(("RAYON_NUM_THREADS".to_owned(), std::ffi::OsString::from("2")));
+    out
+}
+
+pub fn launch_db(
+    exe: &Path,
+    attempt: &Path,
+    args: &[std::ffi::OsString],
+    allowed_env: &[String],
+    memory_mb: u64,
+    timeout_secs: u64,
+) -> io::Result<Child> {
+    if !exe.is_absolute() || !attempt.is_absolute() || memory_mb == 0 || timeout_secs == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for path in [exe, attempt] {
+        pipecraft_core::workspace::require_local(path)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    }
+    #[cfg(windows)]
+    let ancestors = platform::pin(attempt)?;
+    if !fs::symlink_metadata(exe)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    require_plain(attempt, true)?;
+    let env = build_db_env(allowed_env);
+    Ok(Child {
+        inner: platform::spawn_db(exe, attempt, args, &env, memory_mb, timeout_secs)?,
+        #[cfg(windows)]
+        _ancestors: ancestors,
+        started: Instant::now(),
+        timeout: Duration::from_secs(timeout_secs),
+    })
+}
+
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;

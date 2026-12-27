@@ -59,6 +59,8 @@ ENV PIPECRAFT_AGENT=/opt/pipecraft-agent/pipecraft-agent PIPECRAFT_TEST_LINUX_SE
                         "--private-registry-url", "https://registry.internal:9444", "/opt/pipecraft-agent",
                         "linux01", "https://control.internal", "acme", "prod", "database", "v1"],
                        check=True, timeout=60)
+        subprocess.run([*cmd, "sh", f"{AGENT}/install-linux.sh", "--check", "--upgrade",
+                        "/opt/pipecraft-agent"], check=True, timeout=60)
         subprocess.run([*cmd, "python3", "-B", f"{SUITE}/test_native_service.py", "-v"],
                        check=True, timeout=180)
 

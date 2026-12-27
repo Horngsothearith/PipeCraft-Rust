@@ -192,6 +192,21 @@ def qualify(tmp):
         api("auth/login", {"username": "alice", "password": password})
         api("logging/purge", {}, 403)
         api("artifacts", {"project_flow_json": "private-test-sentinel"}, 404)
+        def ready_probe(expect_ok=True):
+            result = subprocess.run(
+                [*base, "-f", "compose.production.yaml", "-f", fixture,
+                 "exec", "-T", "control", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/ready"],
+                cwd=ROOT, env=env, timeout=15, capture_output=True)
+            return (result.returncode == 0) == expect_ok
+
+        assert api("authority")["production"] and not api("authority")["held"] and not api("authority")["restore_pending"]
+        assert json.loads(compose("exec", "-T", "registry", "python", "-B", "registry_health.py"))["ready"]
+        assert not json.loads(admin("hold-dispatch"))["ready"]
+        assert api("authority")["held"]
+        wait_for(lambda: ready_probe(False), "HAProxy 503 during dispatch hold", 20)
+        assert json.loads(admin("resume-dispatch", "--reconciled"))["ready"]
+        wait_for(lambda: ready_probe(True), "HAProxy 200 after dispatch resume", 20)
+        assert not api("authority")["held"]
         assert not api("runs")["runs"] and not api("releases")["releases"]
         for job in ("sign", "publish", "approve", "register"):
             compose("run", "--rm", "-T", job)
@@ -232,6 +247,7 @@ def qualify(tmp):
         compose("exec", "-T", "-u", "postgres", "standby", "pg_ctl", "promote", "-w")
         wait_for(lambda: sql("standby", "SELECT pg_is_in_recovery()") == b"f", "promoted primary")
         assert json.loads(admin("ready"))["ready"]
+        wait_for(lambda: ready_probe(True), "HAProxy 200 after standby promotion", 20)
         assert probe("/runs/uncertain/permit") == {"state": "committing"}
         assert probe("/runs/claim") is None
         detail = api("runs/uncertain")
@@ -239,8 +255,14 @@ def qualify(tmp):
         assert api("runs/" + run_id)["run"]["state"] == "done"
         assert len(api("runs")["runs"]) == 3
         check = json.loads(compose("exec", "-T", "control-b", "python", "-B", "production_health.py", "api"))
-        assert check["ready"] and check["committing"] == 1
+        assert check["ready"] and check["committing"] == 1 and not check["dispatch_held"] and not check["restore_pending"]
+        prom = compose("exec", "-T", "control-b", "python", "-B", "production_health.py", "api", "--prometheus").decode()
+        assert 'pipecraft_ready{role="api"} 1' in prom and 'pipecraft_runs_committing{role="api"} 1' in prom
         assert sql("standby", "SELECT count(*) FROM pipecraft.runs WHERE schedule_id='daily'") == b"1"
+        revoked = api("releases/revoke", {"tenant": "demo", "environment": "qa", "pool": "default",
+                                          "binding": "v1", "release_id": "orders-v1"})
+        assert revoked["revoked"]
+        assert not [r for r in api("releases")["releases"] if r["enabled"]]
         print("Passed replica promotion with an outstanding grant and a single scheduled occurrence.", flush=True)
     finally:
         compose("down", "--volumes", "--rmi", "local", "--remove-orphans")

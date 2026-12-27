@@ -127,12 +127,40 @@ fn stage_db(
     }
     staging::verify_connections_exist(store, &release.plan.db_bindings)
         .map_err(|e| AttemptFailure::new("missing_connection", format!("{e:#}")))?;
+    let mut allowed_env = Vec::new();
+    for name in &release.plan.db_bindings {
+        let (profile, _) = postgres::binding(store, name)
+            .map_err(|e| AttemptFailure::new("missing_connection", format!("{e:#}")))?;
+        let var = profile.password_env.trim();
+        if !var.is_empty() && !allowed_env.iter().any(|existing: &String| existing == var) {
+            allowed_env.push(var.to_owned());
+        }
+    }
     let attempt = Attempt::new(store, job, release)
         .map_err(|e| AttemptFailure::new("invalid_input", format!("{e:#}")))?;
-    let (_, project) =
-        policy::prepare(&release.project).map_err(|e| AttemptFailure::new("invalid_release", e))?;
-    let workspace = Workspace::open_attempt(&attempt.0)
+    let job_path = attempt.0.join("job.json");
+    let result_path = attempt.0.join("stage.result.json");
+    let bytes_path = attempt.0.join("stage.bytes");
+    save(&job_path, job, false)
         .map_err(|e| AttemptFailure::new("storage_error", format!("{e:#}")))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| AttemptFailure::new("runner_error", format!("{e:#}")))?;
+    let config_path = store.root.join("agent.json");
+    let args: Vec<std::ffi::OsString> = vec![
+        "db-stage".into(),
+        "--config".into(),
+        config_path.into_os_string(),
+        "--attempt".into(),
+        attempt.0.as_os_str().to_owned(),
+        "--job".into(),
+        job_path.into_os_string(),
+        "--output".into(),
+        release.plan.output.clone().into(),
+        "--result".into(),
+        result_path.clone().into_os_string(),
+        "--bytes".into(),
+        bytes_path.clone().into_os_string(),
+    ];
     if stopped(stop) {
         return Err(AttemptFailure::code_only("stopped"));
     }
@@ -140,42 +168,83 @@ fn stage_db(
         api.renew(job)
             .map_err(|_| AttemptFailure::code_only("lease_lost"))?;
     }
-    let cancel = CancelFlag::new();
     let timeout = Duration::from_secs(store.cfg.timeout_seconds);
     let lease_interval = Duration::from_secs((job.lease_seconds / 3).min(15));
     let started = Instant::now();
     let mut renewed = started;
     let output = &release.plan.output;
-    let staged = thread::scope(|scope| {
-        let worker = scope.spawn(|| postgres::stage(store, job, &project, &workspace, output, &cancel));
-        while !worker.is_finished() {
-            if stopped(stop) {
-                cancel.cancel();
-                return Err(AttemptFailure::code_only("stopped"));
+    let mut child = host::launch_db(
+        &exe,
+        &attempt.0,
+        &args,
+        &allowed_env,
+        store.cfg.memory_mb,
+        store.cfg.timeout_seconds,
+    )
+    .map_err(|e| AttemptFailure::new("runner_error", format!("{e:#}")))?;
+    let succeeded = loop {
+        if stopped(stop) {
+            return Err(AttemptFailure::code_only("stopped"));
+        }
+        if started.elapsed() >= timeout {
+            return Err(AttemptFailure::new(
+                "timeout",
+                format!("Execution timed out after {}s.", store.cfg.timeout_seconds),
+            ));
+        }
+        if let Some(api) = api {
+            if renewed.elapsed() >= lease_interval {
+                renewed = Instant::now();
+                api.renew(job)
+                    .map_err(|_| AttemptFailure::code_only("lease_lost"))?;
             }
-            if started.elapsed() >= timeout {
-                cancel.cancel();
-                return Err(AttemptFailure::new(
-                    "timeout",
-                    format!("Execution timed out after {}s.", store.cfg.timeout_seconds),
-                ));
-            }
-            if let Some(api) = api {
-                if renewed.elapsed() >= lease_interval {
-                    renewed = Instant::now();
-                    if api.renew(job).is_err() {
-                        cancel.cancel();
-                        return Err(AttemptFailure::code_only("lease_lost"));
-                    }
+        }
+        match child
+            .try_wait()
+            .map_err(|e| AttemptFailure::new("runner_error", format!("{e:#}")))?
+        {
+            Some(status) => break status,
+            None => thread::sleep(Duration::from_millis(40)),
+        }
+    };
+    drop(child);
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StageOk {
+        counts: staging::Counts,
+        proof: Option<postgres::Proof>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StageErr {
+        error: String,
+    }
+
+    if !succeeded {
+        if let Ok(raw) = pipecraft_core::workspace::read_limited(&result_path, 256 * 1024) {
+            if let Ok(parsed) = serde_json::from_slice::<StageErr>(&raw) {
+                if !parsed.error.trim().is_empty() {
+                    return Err(AttemptFailure::new("validation_error", parsed.error));
                 }
             }
-            thread::sleep(Duration::from_millis(40));
         }
-        worker
-            .join()
-            .map_err(|_| AttemptFailure::new("runner_error", "Database staging worker panicked."))?
-            .map_err(|e| AttemptFailure::new("validation_error", format!("{e:#}")))
-    })?;
+        return Err(AttemptFailure::new(
+            "runner_error",
+            "Database staging worker exited with a non-zero status.",
+        ));
+    }
+    let meta_bytes = pipecraft_core::workspace::read_limited(&result_path, 256 * 1024)
+        .map_err(|e| AttemptFailure::new("storage_error", format!("{e:#}")))?;
+    let meta: StageOk = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| AttemptFailure::new("storage_error", format!("{e:#}")))?;
+    let staged_bytes = pipecraft_core::workspace::read_limited(&bytes_path, MAX_OUTPUT)
+        .map_err(|e| AttemptFailure::new("storage_error", format!("{e:#}")))?;
+    let staged = postgres::Staged {
+        counts: meta.counts,
+        bytes: staged_bytes,
+        proof: meta.proof,
+    };
     if stopped(stop) {
         return Err(AttemptFailure::code_only("stopped"));
     }

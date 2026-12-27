@@ -30,7 +30,8 @@ x-server: &server
 x-api: &api
   <<: *server
   command: [python, -B, control.py, --db, "@/control/ledger.dsn", serve, --host, 0.0.0.0,
-            --port, "9443", --ca, /control/ca.pem, --cert, /control/server.pem, --key, /control/server.key]
+            --port, "9443", --ca, /control/ca.pem, --cert, /control/server.pem, --key, /control/server.key,
+            --health-host, 0.0.0.0, --health-port, "9445"]
   networks: [requests, ledger-net]
   healthcheck:
     test: [CMD, python, -B, production_health.py, api]

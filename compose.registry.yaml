@@ -27,7 +27,7 @@ services:
     ports:
       - "127.0.0.1:${PIPECRAFT_REGISTRY_PORT:-9444}:9444"
     healthcheck:
-      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 9444), 2).close()"]
+      test: [CMD, python, -B, registry_health.py]
       interval: 10s
       start_interval: 1s
       start_period: 10s

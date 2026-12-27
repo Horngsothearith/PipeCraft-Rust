@@ -61,16 +61,9 @@ fn check_provisioning(store: &Store) -> Result<()> {
             "client key must be owner-only"
         );
     }
-    let release = store.trust("release.pub", 32)?;
-    let approval = store.trust("approval.pub", 32)?;
-    ensure!(
-        release.len() == 32
-            && approval.len() == 32
-            && release != approval
-            && release.iter().any(|&b| b != 0)
-            && approval.iter().any(|&b| b != 0),
-        "invalid release or approval trust"
-    );
+    let release = store.trust_keys("release.pub")?;
+    let approval = store.trust_keys("approval.pub")?;
+    crate::store::check_disjoint_keys(&release, &approval)?;
     // Build the same client as the worker. No registration, claim or DNS lookup.
     control::tls_builder(store, "client.pem")?.build()?;
     if store.cfg.allow_db {

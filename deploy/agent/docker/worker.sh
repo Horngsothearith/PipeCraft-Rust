@@ -25,10 +25,46 @@ if [ "${1:-}" = external ]; then
         [ "$(wc -c < "$src")" -le 65536 ] || fail "Oversized file: $src"
         install -m 0600 "$src" "$scratch/$name"
     done
-    [ "$(wc -c < "$scratch/release.pub")" -eq 32 ] &&
-        [ "$(wc -c < "$scratch/approval.pub")" -eq 32 ] &&
-        ! cmp -s "$scratch/release.pub" "$scratch/approval.pub" ||
-        fail 'Supply two distinct raw 32-byte signing public keys.'
+    dd if=/dev/zero of="$scratch/zero32" bs=32 count=1 2>/dev/null ||
+        fail 'Cannot validate signing public keys.'
+    split_keyring() {
+        role=$1
+        file=$2
+        size=$(wc -c < "$file")
+        case "$size" in
+            32|64|96|128) ;;
+            *) fail "Signing keyring $role.pub must contain 1 to 4 raw 32-byte keys (32, 64, 96, or 128 bytes)." ;;
+        esac
+        count=$((size / 32))
+        i=0
+        while [ "$i" -lt "$count" ]; do
+            chunk="$scratch/k_${role}_${i}"
+            dd if="$file" of="$chunk" bs=32 count=1 skip="$i" 2>/dev/null ||
+                fail "Cannot read key chunk from $role.pub."
+            ! cmp -s "$chunk" "$scratch/zero32" ||
+                fail "All-zero key rejected in $role.pub."
+            j=0
+            while [ "$j" -lt "$i" ]; do
+                ! cmp -s "$chunk" "$scratch/k_${role}_${j}" ||
+                    fail "Duplicate key rejected in $role.pub."
+                j=$((j + 1))
+            done
+            i=$((i + 1))
+        done
+        eval "${role}_count=$count"
+    }
+    split_keyring release "$scratch/release.pub"
+    split_keyring approval "$scratch/approval.pub"
+    i=0
+    while [ "$i" -lt "$release_count" ]; do
+        j=0
+        while [ "$j" -lt "$approval_count" ]; do
+            ! cmp -s "$scratch/k_release_${i}" "$scratch/k_approval_${j}" ||
+                fail 'Supply disjoint release and approval signing keyrings.'
+            j=$((j + 1))
+        done
+        i=$((i + 1))
+    done
 
     initialize() {
         set -- pipecraft-agent init --root "$1" --agent "$AGENT_ID" --endpoint "$ENDPOINT" \

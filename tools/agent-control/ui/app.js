@@ -1371,18 +1371,40 @@
             el("td", {}, el("span", { class: "pill " + (status === "Active" ? "pill-enabled" : "pill-neutral"), text: status }),
               recordNote("Expires " + fmtTime(a.expires))),
             el("td", { class: "mono", text: fmtTime(a.registered_at) }),
-            recordActions(status === "Active" && hasPerm("jobs:write") ? el("button", {
-              type: "button", class: "btn btn-secondary btn-xs", text: "Register job",
-              onclick: () => {
-                openModal("job");
-                $("job-id").value = $("job-name").value = a.release_id;
-                $("job-digest").value = a.digest;
-                $("job-tenant").value = a.tenant;
-                $("job-env").value = a.environment;
-                $("job-pool").value = a.pool;
-                $("job-binding").value = a.binding;
-              },
-            }) : null)
+            recordActions(
+              status === "Active" && hasPerm("jobs:write") ? el("button", {
+                type: "button", class: "btn btn-secondary btn-xs", text: "Register job",
+                onclick: () => {
+                  openModal("job");
+                  $("job-id").value = $("job-name").value = a.release_id;
+                  $("job-digest").value = a.digest;
+                  $("job-tenant").value = a.tenant;
+                  $("job-env").value = a.environment;
+                  $("job-pool").value = a.pool;
+                  $("job-binding").value = a.binding;
+                },
+              }) : null,
+              status === "Active" && hasPerm("jobs:write") ? el("button", {
+                type: "button", class: "btn btn-xs record-delete", text: "Revoke",
+                "aria-label": `Revoke release ${a.release_id}`,
+                onclick: async (e) => {
+                  const button = e.currentTarget;
+                  if (await confirmAction(
+                    "Revoke release",
+                    `Revoke “${a.release_id}” (${a.binding}) in ${recordScope(a)}? Queued runs will stop claiming it and ungranted runs will be blocked.`,
+                    "Revoke release"
+                  )) {
+                    await updateRecord(button, "/api/releases/revoke", `Revoked release ${a.release_id}`, {
+                      tenant: a.tenant,
+                      environment: a.environment,
+                      pool: a.pool,
+                      binding: a.binding,
+                      release_id: a.release_id,
+                    });
+                  }
+                },
+              }) : null
+            )
           );
         });
       return;

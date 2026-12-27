@@ -172,10 +172,37 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Inspect or rotate Ed25519 signing public keys (1..=4 per role).
+    TrustKeys {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_enum)]
+        role: release::TrustRole,
+        #[arg(long, value_enum)]
+        action: release::TrustAction,
+        #[arg(long)]
+        public: Option<PathBuf>,
+    },
     /// Native Windows SCM or Linux systemd entry point.
     Service {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Internal isolated child process for database staging.
+    #[command(hide = true)]
+    DbStage {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        attempt: PathBuf,
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        output: String,
+        #[arg(long)]
+        result: PathBuf,
+        #[arg(long)]
+        bytes: PathBuf,
     },
 }
 
@@ -430,7 +457,67 @@ fn command() -> Result<()> {
             host::check_service(&state)?;
             println!("Service configuration, trust and offline sandbox verified.");
         }
+        Command::TrustKeys {
+            config,
+            role,
+            action,
+            public,
+        } => {
+            let store = Store::open(&config)?;
+            let report = release::manage_trust_keys(&store, role, action, public.as_deref())?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
         Command::Service { config } => serve(config, true, false)?,
+        Command::DbStage {
+            config,
+            attempt,
+            job,
+            output,
+            result,
+            bytes,
+        } => {
+            let attempt = store::absolute(&attempt)?;
+            let job_path = store::absolute(&job)?;
+            let result_path = store::absolute(&result)?;
+            let bytes_path = store::absolute(&bytes)?;
+            let outcome = (|| -> Result<()> {
+                // Intentionally skip store.lock(), trust/client.pem, trust/token,
+                // and any control-plane contact in the isolated staging child.
+                let store = Store::open(&config)?;
+                let claim: control::Claim = store::load(&job_path)?;
+                claim.validate()?;
+                let project_bytes =
+                    read_limited(&attempt.join("project.flow.json"), MAX_PROJECT_BYTES)?;
+                let (plan, project) =
+                    policy::prepare(&project_bytes).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    plan.runtime == store::RUNTIME_DB && plan.output == output,
+                    "staged job plan mismatch"
+                );
+                let workspace = pipecraft_core::workspace::Workspace::open_attempt(&attempt)?;
+                let cancel = pipecraft_core::error::CancelFlag::new();
+                let staged =
+                    postgres::stage(&store, &claim, &project, &workspace, &output, &cancel)?;
+                store::write(&bytes_path, &staged.bytes, true)?;
+                store::save(
+                    &result_path,
+                    &serde_json::json!({
+                        "counts": staged.counts,
+                        "proof": staged.proof,
+                    }),
+                    true,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = outcome {
+                let _ = store::save(
+                    &result_path,
+                    &serde_json::json!({ "error": format!("{err:#}") }),
+                    true,
+                );
+                return Err(err);
+            }
+        }
     };
     Ok(())
 }

@@ -327,6 +327,104 @@ class PrivateRegistryLoopbackTests(unittest.TestCase):
         self.assertNotIn("db.internal", events_json)
         self.assertNotIn("steps", events_json)
 
+    def test_revoke_approval_cli_and_audit_stream(self):
+        import io
+        from unittest import mock
+
+        digest, proj, rel, _ = make_bundle("RevokeMe")
+        who = lambda name: self.reg.authenticate("token", self.tokens[name].encode())
+        self.reg.publish_bundle(who("ci-01"), digest, proj, rel)
+        self.reg.approve_digest(who("app-01"), digest, make_approval(digest))
+        self.assertEqual(len(self.reg.fetch_file(who("ag-v1"), digest, "approval.json")) > 0, True)
+
+        stderr_buf = io.StringIO()
+        stdout_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"PIPECRAFT_AUDIT_STDOUT": "1"}):
+            with mock.patch("sys.stderr", stderr_buf), mock.patch("sys.stdout", stdout_buf):
+                rc = pr.main([
+                    "--root", str(self.root), "revoke-approval",
+                    "--digest", digest, "--tenant", "demo", "--environment", "qa",
+                    "--pool", "default", "--binding", "v1",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(stdout_buf.getvalue())["revoked"])
+        audit_records = [json.loads(line) for line in stderr_buf.getvalue().splitlines()]
+        self.assertEqual(audit_records[-1]["component"], "registry")
+        self.assertEqual(audit_records[-1]["action"], "approval_revoked")
+        self.assertEqual(audit_records[-1]["level"], "warn")
+        self.assertEqual(audit_records[-1]["digest"], digest)
+        self.assertEqual(audit_records[-1]["binding"], "v1")
+
+        # Approval file gone and agent fetch denied; second revoke returns 404
+        app_path = self.reg.blobs / digest / "approvals" / pr.approval_filename("demo", "qa", "default", "v1")
+        self.assertFalse(app_path.exists())
+        s, _, _ = http_req(self.port, "GET", f"/releases/{digest}/project.flow.json", headers=self.hdr("ag-v1"))
+        self.assertEqual(s, 404)
+        with self.assertRaises(pr.Error) as ctx:
+            self.reg.revoke_approval(digest, ("demo", "qa", "default"), "v1")
+        self.assertEqual(ctx.exception.status, 404)
+        # Empty approvals directory after revoking last approval must remain valid
+        self.assertTrue(self.reg.verify_integrity()["ok"])
+
+    def test_verify_integrity_clean_tampered_and_orphans(self):
+        import io
+        from unittest import mock
+
+        digest, proj, rel, _ = make_bundle("ScrubMe")
+        who = lambda name: self.reg.authenticate("token", self.tokens[name].encode())
+        self.reg.publish_bundle(who("ci-01"), digest, proj, rel)
+        self.reg.approve_digest(who("app-01"), digest, make_approval(digest))
+
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(pr.main(["--root", str(self.root), "verify"]), 0)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res, {"ok": True, "releases": 1, "approvals": 1, "errors": []})
+
+        # Orphan dir under blobs/
+        orphan_dir = self.reg.blobs / ("b" * 64)
+        orphan_dir.mkdir()
+        self.assertFalse(self.reg.verify_integrity()["ok"])
+        orphan_dir.rmdir()
+
+        # Orphan file under blobs/<digest>/
+        orphan_file = self.reg.blobs / digest / "extra.json"
+        orphan_file.write_bytes(b"{}")
+        res = self.reg.verify_integrity()
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("orphan_file" in e for e in res["errors"]))
+        orphan_file.unlink()
+
+        # Orphan approval under blobs/<digest>/approvals/
+        orphan_app = self.reg.blobs / digest / "approvals" / "demo__qa__default__ghost.json"
+        orphan_app.write_bytes(b"{}")
+        res = self.reg.verify_integrity()
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("orphan_approval" in e for e in res["errors"]))
+        orphan_app.unlink()
+
+        # Tampered project.flow.json
+        proj_path = self.reg.blobs / digest / "project.flow.json"
+        proj_path.write_bytes(b'{"tampered":true}')
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(pr.main(["--root", str(self.root), "verify"]), 1)
+        res = json.loads(out.getvalue())
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("hash_mismatch" in e for e in res["errors"]))
+        proj_path.write_bytes(proj)
+
+        # Hardlink rejected
+        hl_path = self.root / "hardlink-copy.json"
+        os.link(proj_path, hl_path)
+        try:
+            res = self.reg.verify_integrity()
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("hardlink" in e for e in res["errors"]))
+        finally:
+            hl_path.unlink(missing_ok=True)
+        self.assertTrue(self.reg.verify_integrity()["ok"])
+
 
 @unittest.skipUnless(HAVE_OPENSSL, "OpenSSL CLI required for mTLS tests")
 class PrivateRegistryMtlsTests(unittest.TestCase):
@@ -398,6 +496,26 @@ class PrivateRegistryMtlsTests(unittest.TestCase):
         s, _, got = http_req(self.port, "GET", f"/releases/{digest}/project.flow.json", tls_ctx=ag_ctx)
         self.assertEqual(s, 200)
         self.assertEqual(got, proj)
+
+        # DELETE approval over mTLS: CI and agent forbidden, approver allowed once, then 404
+        for bad_ctx in (ci_ctx, ag_ctx):
+            s, _, _ = http_req(self.port, "DELETE", f"/releases/{digest}/approvals/v1", tls_ctx=bad_ctx)
+            self.assertEqual(s, 403)
+        s, _, body = http_req(self.port, "DELETE", f"/releases/{digest}/approvals/v1", tls_ctx=app_ctx)
+        self.assertEqual(s, 200)
+        self.assertTrue(json.loads(body)["revoked"])
+        s, _, _ = http_req(self.port, "DELETE", f"/releases/{digest}/approvals/v1", tls_ctx=app_ctx)
+        self.assertEqual(s, 404)
+        s, _, _ = http_req(self.port, "GET", f"/releases/{digest}/project.flow.json", tls_ctx=ag_ctx)
+        self.assertEqual(s, 404)
+
+        # Revoked approver cannot delete approvals
+        s, _, _ = http_req(self.port, "PUT", f"/releases/{digest}/approval.json", make_approval(digest),
+                           {"Content-Type": "application/json"}, tls_ctx=app_ctx)
+        self.assertEqual(s, 200)
+        self.reg.revoke("approver")
+        s, _, _ = http_req(self.port, "DELETE", f"/releases/{digest}/approvals/v1", tls_ctx=app_ctx)
+        self.assertEqual(s, 403)
 
     def test_native_agent_publish_approve_and_fetch_over_mtls(self):
         agent_bin = Path(__file__).resolve().parents[2] / "target" / "release" / (

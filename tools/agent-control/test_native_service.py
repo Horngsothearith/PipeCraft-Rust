@@ -1,5 +1,6 @@
 """Native service preflight tests plus opt-in Linux lifecycle checks in an isolated container."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,10 +19,30 @@ from test_agent import AGENT, ORDERS
 from test_control import OPENSSL, mint_certificates
 
 
-qualification = runpy.run_path(str(Path(__file__).resolve().parents[2] / "deploy/agent/qualify-service.py"))
+DEPLOY_AGENT = Path(__file__).resolve().parents[2] / "deploy/agent"
+qualification = runpy.run_path(str(DEPLOY_AGENT / "qualify-service.py"))
 
 
 class QualificationEvidence(unittest.TestCase):
+    def _make_worker(self, *, allow_db=False):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        for folder in ("journal", "output", "sealed"):
+            (root / folder).mkdir()
+        volume = "a" * 32
+        (root / "volume.id").write_text(volume, encoding="ascii")
+        cfg = {
+            "agent": "node1",
+            "scope": {"tenant": "demo", "environment": "qa", "pool": "default", "binding": "v1"},
+            "endpoint": "https://127.0.0.1",
+            "dev_loopback": False,
+            "allow_db": allow_db,
+            "private_registry_url": "https://127.0.0.1:9444",
+        }
+        (root / "agent.json").write_text(json.dumps(cfg), encoding="utf-8")
+        return root, cfg, volume
+
     def test_evidence_needs_real_transition_and_unmodified_output(self):
         verify = qualification["verify"]
         before = dict(phase="published", platform=sys.platform, boot="old", invocation="first",
@@ -37,6 +58,154 @@ class QualificationEvidence(unittest.TestCase):
                                 (dict(second, inode=456), "restart")]:
             with self.assertRaises(qualification["QualificationError"]):
                 verify(before, row, transition)
+
+    def test_custom_csv_digest_and_output_file(self):
+        root, cfg, volume = self._make_worker(allow_db=False)
+        payload = b"id,name\n1,alice\n"
+        digest = "c" * 64
+        out_hash = hashlib.sha256(payload).hexdigest()
+        seal = "1" * 32
+        out_dir = root / "output/custom_run"
+        out_dir.mkdir()
+        (out_dir / "custom.csv").write_bytes(payload)
+        record = {
+            "agent": cfg["agent"], "volume": volume, "scope": cfg["scope"],
+            "authority": cfg["endpoint"], "phase": "published", "file": "custom.csv",
+            "seal": seal, "output_sha256": out_hash, "counts": {"rows": 1, "rejected": 0},
+            "job": {"run_id": "custom_run", "binding": "v1", "runtime": "csv-v1",
+                    "attempt": 1, "digest": digest, "lease_seconds": 60},
+        }
+        (root / "journal/custom_run.receipt.json").write_text(json.dumps(record), encoding="utf-8")
+        ev = qualification["evidence"](root, "custom_run", "published", mode="csv",
+                                       digest=digest, output_file="custom.csv")
+        self.assertEqual(ev["mode"], "csv")
+        self.assertEqual(ev["digest"], digest)
+        self.assertEqual(ev["output_file"], "custom.csv")
+        self.assertEqual(ev["output_sha256"], out_hash)
+        # Default synthetic CSV mode rejects custom digest/file.
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published", output_file="custom.csv")
+        # Mismatched digest or output file rejected.
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published", digest="d" * 64, output_file="custom.csv")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published", digest=digest, output_file="other.csv")
+        # --database-records forbidden in CSV mode.
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published", digest=digest,
+                                      database_records=root / "db.json")
+        # Corrupted output CSV rejected.
+        (out_dir / "custom.csv").write_bytes(b"corrupt\n")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "custom_run", "published", digest=digest, output_file="custom.csv")
+
+    def test_db_qualification_evidence_and_database_records(self):
+        root, cfg, volume = self._make_worker(allow_db=True)
+        digest = "e" * 64
+        out_hash = hashlib.sha256(b"snapshot-bytes").hexdigest()
+        snap_hash = "9" * 64
+        seal = "2" * 32
+        proof = {"installation": "inst-prod-01", "snapshot_sha256": snap_hash, "source_rows": 12}
+        record = {
+            "agent": cfg["agent"], "volume": volume, "scope": cfg["scope"],
+            "authority": cfg["endpoint"], "phase": "published", "file": "db:warehouse/public.orders",
+            "seal": seal, "output_sha256": out_hash, "counts": {"rows": 10, "rejected": 2},
+            "database": proof,
+            "job": {"run_id": "db_run", "binding": "v1", "runtime": "db-v1",
+                    "attempt": 1, "digest": digest, "lease_seconds": 60},
+        }
+        (root / "journal/db_run.receipt.json").write_text(json.dumps(record), encoding="utf-8")
+        db_row = {
+            "run_id": "db_run",
+            "output_id": record["file"],
+            "binding": "v1",
+            "release_sha256": digest,
+            "output_sha256": out_hash,
+            "row_count": 10,
+            "installation_id": proof["installation"],
+            "snapshot_sha256": snap_hash,
+            "source_rows": 12,
+        }
+        db_records = root / "db_records.json"
+        db_records.write_text(json.dumps([db_row]), encoding="utf-8")
+
+        before = qualification["evidence"](root, "db_run", "published", mode="db",
+                                           digest=digest, database_records=db_records)
+        self.assertEqual(before["mode"], "db")
+        self.assertEqual(before["database_installation"], proof["installation"])
+        self.assertEqual(before["source_rows"], 12)
+        self.assertNotIn("inode", before)
+        # verify() in db mode enforces receipt stability without requiring inode/modified.
+        after = dict(before, platform=sys.platform, boot="old", invocation="second")
+        qualification["verify"](dict(before, platform=sys.platform, boot="old", invocation="first"),
+                                after, "restart")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["verify"](dict(before, platform=sys.platform, boot="old", invocation="first"),
+                                    dict(after, receipt="changed"), "restart")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["verify"](dict(before, platform=sys.platform, boot="old", invocation="first"),
+                                    dict(after, snapshot_sha256="8" * 64), "restart")
+
+        # Mismatched, missing, or duplicate database records must fail.
+        for bad in ([], [dict(db_row, installation_id="other")], [dict(db_row, row_count=99)],
+                    [dict(db_row, source_rows=0)], [dict(db_row, snapshot_sha256="0" * 64)],
+                    [db_row, db_row]):
+            db_records.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(qualification["QualificationError"]):
+                qualification["evidence"](root, "db_run", "published", mode="db",
+                                          digest=digest, database_records=db_records)
+
+        # Prepared DB run rejects an already-present destination receipt and validates sealed hash.
+        (root / "journal/db_run.receipt.json").unlink()
+        (root / "sealed" / seal).write_bytes(b"snapshot-bytes")
+        (root / "journal/pending.json").write_text(json.dumps(dict(record, phase="prepared")), encoding="utf-8")
+        db_records.write_text(json.dumps([db_row]), encoding="utf-8")
+        with self.assertRaises(qualification["QualificationError"]):
+            qualification["evidence"](root, "db_run", "prepared", mode="db",
+                                      digest=digest, database_records=db_records)
+        db_records.write_text(json.dumps([]), encoding="utf-8")
+        prep = qualification["evidence"](root, "db_run", "prepared", mode="db",
+                                         digest=digest, database_records=db_records)
+        self.assertEqual(prep["phase"], "prepared")
+
+    @unittest.skipUnless(AGENT, "set PIPECRAFT_AGENT to test installer upgrade check")
+    def test_installer_upgrade_check_only(self):
+        bin_dir = Path(AGENT).resolve(strict=True).parent
+        if sys.platform == "win32":
+            script = DEPLOY_AGENT / "install-windows.ps1"
+            ps = shutil.which("powershell.exe") or str(
+                Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            )
+            res = subprocess.run(
+                [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                 "-Binaries", str(bin_dir), "-Upgrade", "-CheckOnly"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("Upgrade preflight passed", res.stdout)
+            with tempfile.TemporaryDirectory() as missing:
+                bad = subprocess.run(
+                    [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                     "-Binaries", missing, "-Upgrade", "-CheckOnly"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+        elif sys.platform == "linux":
+            script = DEPLOY_AGENT / "install-linux.sh"
+            res = subprocess.run(
+                ["sh", str(script), "--check", "--upgrade", str(bin_dir)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("Upgrade preflight passed", res.stdout)
+            with tempfile.TemporaryDirectory() as missing:
+                bad = subprocess.run(
+                    ["sh", str(script), "--check", "--upgrade", missing],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad.returncode, 0)
 
 
 @unittest.skipUnless(AGENT and Path(OPENSSL).is_file(), "build agent and install OpenSSL")

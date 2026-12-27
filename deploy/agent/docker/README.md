@@ -8,17 +8,18 @@ Run the commands from the folder containing `compose.yaml`. For the Docker ZIP, 
 
 `compose.production.yaml` deploys the control plane only. Customer registries, signing keys and worker identities stay off this host.
 
-- **`control-a` and `control-b`** run two stateless `production-control` API replicas (`control.py` on port `9443`) connected to your external PostgreSQL ledger via verified TLS (`sslmode=verify-full`).
-- **`control`** runs HAProxy TCP pass-through on port `443` forwarding mTLS unchanged to healthy API replicas, with a local-only readiness probe at `http://127.0.0.1:8404/ready`.
-- **`console`** runs Control Center with `PIPECRAFT_PRODUCTION=1` (named individual accounts only, HSTS, login rate limiting, 30-minute idle timeout, and externally managed audit policy) on `127.0.0.1:${PIPECRAFT_PRODUCTION_CONSOLE_PORT:-8643}`.
+- **`control-a` and `control-b`** run two stateless `production-control` API replicas (`control.py` on port `9443`, internal HTTP readiness probe `GET /ready` on port `9445`) connected to your external PostgreSQL ledger via verified TLS (`sslmode=verify-full`).
+- **`control`** runs HAProxy TCP pass-through on port `443` forwarding mTLS unchanged to API replicas that pass active HTTP `GET /ready` checks on port `9445`, with a local-only readiness probe at `http://127.0.0.1:8404/ready`.
+- **`console`** runs Control Center with `PIPECRAFT_PRODUCTION=1` (named individual accounts only, HSTS, login rate limiting, 30-minute idle timeout, authority status `GET /api/authority`, release revocation `POST /api/releases/revoke`, and externally managed audit policy) on `127.0.0.1:${PIPECRAFT_PRODUCTION_CONSOLE_PORT:-8643}`.
 
 Set these variables before starting:
 
 - `PIPECRAFT_AUTHORITY_ID` — 32 lowercase hex characters generated once per installation (`python -c "import secrets; print(secrets.token_hex(16))"`). Keep it separate from database backups.
 - `PIPECRAFT_CONTROL_DIR` — private read-only directory containing `ledger.dsn`, `ca.pem`, `server.pem` and `server.key` for the API replicas.
 - `PIPECRAFT_CONSOLE_DIR` — private read-only directory containing `ledger.dsn`, `server.pem` and `server.key` for the console (plus `db-ca.pem` or the referenced `sslrootcert`).
+- Optional SIEM JSON audit output: set `PIPECRAFT_AUDIT_STDOUT=1` or `PIPECRAFT_AUDIT_LOG=/path/to/audit.jsonl` (operational identifiers only, no secrets or customer rows).
 
-Each API and console container runs `production_health.py` locally to report readiness, TLS expiry within 30 days, queue age, overdue leases, active commits and expiring approvals without calling `tick` or issuing permits. Run the standalone registry separately with `compose.registry.yaml`, which sets `PIPECRAFT_PRODUCTION=1` to enforce mTLS-only identities, reject enabled development tokens and bundled connections, and drain cleanly on `SIGTERM`.
+Each API and console container runs `production_health.py` locally (`--prometheus` emits Prometheus gauges) to report readiness, dispatch hold/restore flags, TLS expiry within 30 days, queue age, overdue leases, active commits and expiring approvals without calling `tick` or issuing permits. Run the standalone registry separately with `compose.registry.yaml`, which sets `PIPECRAFT_PRODUCTION=1` and runs `registry_health.py` to verify TLS expiry, blob/DB integrity, and production invariants.
 
 Verify the full topology against a disposable synchronous TLS PostgreSQL 16 primary/standby pair with:
 

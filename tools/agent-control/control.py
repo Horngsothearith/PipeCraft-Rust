@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -1041,6 +1043,74 @@ def fingerprint(data):
     return hashlib.sha256(data).hexdigest()
 
 
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_ALLOWED_FIELDS = (
+    "run_id", "agent", "actor", "actor_role", "digest", "role", "binding", "status", "error_code",
+)
+_AUDIT_SECRET_RE = re.compile(
+    r"(?i)(?:\b(?:password|pwd|secret|token|cookie|csrf|dsn)\s*=|\bbearer\s+|postgres(?:ql)?://|-----BEGIN\s|\bpcu_)"
+)
+
+
+def _safe_audit_value(key, value):
+    if value is None:
+        return None
+    if key == "status":
+        return value if type(value) is int else None
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\r", "").replace("\n", "").replace("\0", "").strip()
+    if not text or len(text) > 128 or _AUDIT_SECRET_RE.search(text):
+        return None
+    return text
+
+
+def _write_audit_file(path_str, line):
+    if os.path.islink(path_str):
+        return
+    if os.name == "posix":
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path_str, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
+            stream.write(line)
+            stream.flush()
+    else:
+        with open(path_str, "a", encoding="utf-8") as stream:
+            stream.write(line)
+            stream.flush()
+
+
+def emit_audit_event(component, action, *, at=None, level="info", **fields):
+    emit_stdout = os.environ.get("PIPECRAFT_AUDIT_STDOUT") == "1"
+    audit_path = os.environ.get("PIPECRAFT_AUDIT_LOG", "")
+    if not emit_stdout and not audit_path:
+        return
+    record = {
+        "audit": True,
+        "component": str(component),
+        "at": int(time.time() if at is None else at),
+        "action": str(action),
+        "level": level if level in ("info", "warn", "error") else "info",
+    }
+    for key in _AUDIT_ALLOWED_FIELDS:
+        safe = _safe_audit_value(key, fields.get(key))
+        if safe is not None:
+            record[key] = safe
+    line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+    with _AUDIT_LOCK:
+        if emit_stdout:
+            try:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+        if audit_path:
+            try:
+                _write_audit_file(audit_path, line)
+            except OSError:
+                pass
+
+
 def event(db, now, action, *, run=None, agent=None, schedule=None, details=None,
           message=None, level=None, error_code=None, resource=None, source=None):
     run_id = run["run_id"] if run else None
@@ -1079,6 +1149,17 @@ def event(db, now, action, *, run=None, agent=None, schedule=None, details=None,
         "details": merged_details or None,
     })
     log_store.append_tx_entry(entry)
+    emit_audit_event(
+        "control",
+        action,
+        at=now,
+        level=level,
+        run_id=run_id,
+        agent=ev_agent,
+        actor=ctx.get("actor"),
+        actor_role=ctx.get("actor_role"),
+        error_code=error_code,
+    )
 
 
 def get_run(db, run_id):
@@ -2183,6 +2264,133 @@ class Server(ThreadingHTTPServer):
                 print("scheduler unavailable", file=sys.stderr)
 
 
+def _check_cert_not_expired(cert_path):
+    openssl = shutil.which("openssl") or "openssl"
+    try:
+        res = subprocess.run(
+            [openssl, "x509", "-in", str(cert_path), "-noout", "-checkend", "0"],
+            capture_output=True,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+class CertExpiryCache:
+    """Cache openssl expiry checks for 5 seconds keyed by certificate file mtime."""
+
+    def __init__(self, cert_path, ttl_seconds=5.0, clock=time.monotonic):
+        self.cert_path = Path(cert_path) if cert_path else None
+        self.ttl_seconds = ttl_seconds
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._cached = None
+
+    def is_valid(self):
+        if self.cert_path is None:
+            return True
+        try:
+            mtime_ns = self.cert_path.stat().st_mtime_ns
+        except OSError:
+            return False
+        now = self.clock()
+        with self._lock:
+            if (
+                self._cached is not None
+                and self._cached[0] == mtime_ns
+                and (now - self._cached[1]) < self.ttl_seconds
+            ):
+                return self._cached[2]
+        valid = _check_cert_not_expired(self.cert_path)
+        with self._lock:
+            self._cached = (mtime_ns, now, valid)
+        return valid
+
+
+class ReadinessHandler(BaseHTTPRequestHandler):
+    """Minimal HTTP readiness listener serving ONLY GET /ready without leaking details."""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self._reply(code, {"ready": False})
+
+    def _reply(self, status, obj):
+        self.close_connection = True
+        data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.send_response_only(status)
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != "/ready":
+            self._reply(404, {"ready": False})
+            return
+        try:
+            ready = bool(self.server.check_ready())
+        except Exception:
+            ready = False
+        if ready:
+            self._reply(200, {"ready": True})
+        else:
+            self._reply(503, {"ready": False})
+
+    def _reject_method(self):
+        self._reply(405, {"ready": False})
+
+    do_POST = _reject_method
+    do_PUT = _reject_method
+    do_DELETE = _reject_method
+    do_HEAD = _reject_method
+
+
+class ReadinessServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name == "posix"
+    daemon_threads = True
+
+    def __init__(self, address, ledger, cert_path=None):
+        self.ledger = ledger
+        self.cert_cache = CertExpiryCache(cert_path)
+        self.slots = threading.BoundedSemaphore(16)
+        super().__init__(address, ReadinessHandler)
+
+    def check_ready(self):
+        if not self.cert_cache.is_valid():
+            return False
+        with self.ledger.transaction(operation=None):
+            return True
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def finish_request(self, request, client_address):
+        request.settimeout(3)
+        super().finish_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        pass
+
+
 def tls_context(args):
     if args.dev_loopback:
         check(args.host == "127.0.0.1", "loopback_required")
@@ -2310,6 +2518,8 @@ def parser():
     serve.add_argument("--cert")
     serve.add_argument("--key")
     serve.add_argument("--ca")
+    serve.add_argument("--health-host", default="127.0.0.1")
+    serve.add_argument("--health-port", type=int, default=None)
     serve.add_argument("--dev-loopback", action="store_true",
                        help="allow test tokens over HTTP on 127.0.0.1 only")
     return cli
@@ -2340,11 +2550,25 @@ def execute(args):
         tls = tls_context(args)
         check(not ledger.private_mode or tls is not None, "mtls_required")
         address = (args.host, number(args.port, 1, 65535))
+        health_port = None if args.health_port is None else number(args.health_port, 1, 65535)
         ledger.tick()
-        with Server(address, ledger, tls) as server:
-            scheme = "https" if tls else "http"
-            print(f"listening on {scheme}://{args.host}:{args.port}", file=sys.stderr, flush=True)
-            serve_http(server)
+        health_server = None
+        health_thread = None
+        if health_port is not None:
+            health_server = ReadinessServer((args.health_host, health_port), ledger, cert_path=args.cert)
+            health_thread = threading.Thread(target=health_server.serve_forever, daemon=True)
+            health_thread.start()
+        try:
+            with Server(address, ledger, tls) as server:
+                scheme = "https" if tls else "http"
+                print(f"listening on {scheme}://{args.host}:{args.port}", file=sys.stderr, flush=True)
+                serve_http(server)
+        finally:
+            if health_server is not None:
+                health_server.shutdown()
+                health_server.server_close()
+            if health_thread is not None:
+                health_thread.join(timeout=5)
     elif args.command in ("allow", "allow-ci"):
         scope = tuple(getattr(args, key) for key in SCOPE)
         if args.client_cert:

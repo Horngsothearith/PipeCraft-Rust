@@ -241,6 +241,36 @@ pub struct Store {
     pub volume: String,
 }
 
+pub fn key_fingerprint(key: &[u8; 32]) -> String {
+    sha(key)
+}
+
+pub fn parse_trust_keys(bytes: &[u8]) -> Result<Vec<[u8; 32]>> {
+    ensure!(
+        (32..=128).contains(&bytes.len()) && bytes.len() % 32 == 0,
+        "invalid trust keyring size"
+    );
+    let mut keys = Vec::with_capacity(bytes.len() / 32);
+    for chunk in bytes.chunks_exact(32) {
+        let key: [u8; 32] = chunk.try_into().expect("32-byte chunk");
+        ensure!(
+            key.iter().any(|&b| b != 0),
+            "all-zero trust key is not allowed"
+        );
+        ensure!(!keys.contains(&key), "duplicate trust key is not allowed");
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+pub fn check_disjoint_keys(release: &[[u8; 32]], approval: &[[u8; 32]]) -> Result<()> {
+    ensure!(
+        !release.iter().any(|k| approval.contains(k)),
+        "use separate release and approval keys"
+    );
+    Ok(())
+}
+
 impl Store {
     pub fn init(path: &Path, cfg: Config) -> Result<Self> {
         cfg.validate()?;
@@ -330,6 +360,10 @@ impl Store {
 
     pub fn trust(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
         Ok(read_limited(&self.root.join("trust").join(name), limit)?)
+    }
+
+    pub fn trust_keys(&self, name: &str) -> Result<Vec<[u8; 32]>> {
+        parse_trust_keys(&self.trust(name, 128)?)
     }
 }
 

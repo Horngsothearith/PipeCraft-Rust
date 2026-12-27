@@ -1332,6 +1332,239 @@ class ControlCenterTests(unittest.TestCase):
         _, _, raw = self.raw_request("GET", "/api/logs?action=http_request", headers=op)
         self.assertTrue(any(r["path"] == "/api/overview" for r in json.loads(raw)["logs"]))
 
+    def test_private_only_authority_and_release_revoke_return_404_on_sqlite(self):
+        self.assertEqual(self.raw_request("GET", "/api/authority")[0], 401)
+        op = self.login()
+        self.assertEqual(self.raw_request("GET", "/api/authority", headers=op)[0], 404)
+        self.assertEqual(
+            self.raw_request(
+                "POST",
+                "/api/releases/revoke",
+                {"tenant": "demo", "environment": "qa", "pool": "default", "binding": "v1", "release_id": "r1"},
+                headers={"Cookie": op["Cookie"]},
+            )[0],
+            403,
+        )
+        self.assertEqual(
+            self.raw_request(
+                "POST",
+                "/api/releases/revoke",
+                {"tenant": "demo", "environment": "qa", "pool": "default", "binding": "v1", "release_id": "r1"},
+                headers=op,
+            )[0],
+            404,
+        )
+
+    def test_audit_stdout_and_file_redaction(self):
+        import io
+        from unittest import mock
+
+        audit_file = self.root / "audit.jsonl"
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"PIPECRAFT_AUDIT_STDOUT": "1", "PIPECRAFT_AUDIT_LOG": str(audit_file)}):
+            with mock.patch("sys.stderr", stderr_buf):
+                control.emit_audit_event(
+                    "control",
+                    "failed",
+                    at=1700000000,
+                    level="error",
+                    run_id="run-1",
+                    agent="node-1",
+                    actor="alice",
+                    actor_role="operator",
+                    digest=DIGEST,
+                    role="agent",
+                    binding="v1",
+                    status=500,
+                    error_code="invalid_token",
+                    password="SuperSecretPassword!",
+                    token="pcu_secret_token",
+                    cookie="pipecraft_cc_session=abc",
+                    csrf_token="csrf123",
+                    dsn="postgresql://user:pw@db/prod",
+                    sql="SELECT * FROM users",
+                )
+                control.emit_audit_event(
+                    "console",
+                    "login_failed",
+                    actor="password=leaked",
+                    error_code="invalid_credentials",
+                )
+                self.raw_request("POST", "/api/auth/login", {"token": "wrong-audit-secret-token"})
+                op = self.login()
+                self.raw_request(
+                    "POST", "/api/jobs",
+                    {"job_id": "audit-job", "name": "Audit Job", "digest": DIGEST},
+                    headers=op,
+                )
+
+        raw_stderr = stderr_buf.getvalue()
+        raw_file = audit_file.read_text(encoding="utf-8")
+        self.assertEqual(raw_stderr, raw_file)
+        records = [json.loads(line) for line in raw_stderr.splitlines()]
+        self.assertGreaterEqual(len(records), 4)
+        first = records[0]
+        self.assertEqual(first["audit"], True)
+        self.assertEqual(first["component"], "control")
+        self.assertEqual(first["action"], "failed")
+        self.assertEqual(first["level"], "error")
+        self.assertEqual(first["run_id"], "run-1")
+        self.assertEqual(first["error_code"], "invalid_token")
+        self.assertNotIn("actor", records[1])
+        for secret in (
+            "SuperSecretPassword!",
+            "pcu_secret_token",
+            "pipecraft_cc_session",
+            "csrf123",
+            "postgresql://",
+            "SELECT * FROM users",
+            "wrong-audit-secret-token",
+            ADMIN_TOKEN,
+            op["X-PipeCraft-CSRF"],
+            "password=leaked",
+        ):
+            self.assertNotIn(secret, raw_stderr)
+            self.assertNotIn(secret, raw_file)
+
+    def test_readiness_http_server_and_cert_cache(self):
+        from unittest import mock
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            res = mock.Mock()
+            res.returncode = 0
+            return res
+
+        fake_now = [100.0]
+        cert_file = self.root / "server.pem"
+        cert_file.write_text("dummy", encoding="ascii")
+        cache = control.CertExpiryCache(cert_file, ttl_seconds=5.0, clock=lambda: fake_now[0])
+        with mock.patch("control.subprocess.run", side_effect=fake_run):
+            self.assertTrue(cache.is_valid())
+            fake_now[0] += 2.0
+            self.assertTrue(cache.is_valid())
+            self.assertEqual(len(calls), 1)
+            fake_now[0] += 4.0
+            self.assertTrue(cache.is_valid())
+            self.assertEqual(len(calls), 2)
+            os.utime(cert_file, ns=(cert_file.stat().st_atime_ns, cert_file.stat().st_mtime_ns + 1_000_000_000))
+            self.assertTrue(cache.is_valid())
+            self.assertEqual(len(calls), 3)
+
+        server = control.ReadinessServer(("127.0.0.1", 0), self.ledger, cert_path=None)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/ready")
+            resp = conn.getresponse()
+            body = resp.read()
+            hdrs = dict(resp.getheaders())
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(body), {"ready": True})
+            self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+            self.assertEqual(hdrs.get("Connection"), "close")
+
+            for method, path, expected in (("GET", "/other", 404), ("GET", "/ready?x=1", 404), ("POST", "/ready", 405)):
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path)
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, expected)
+
+            with mock.patch.object(self.ledger, "transaction", side_effect=control.Error(503, "dispatch_held")):
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/ready")
+                resp = conn.getresponse()
+                body = resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(json.loads(body), {"ready": False})
+                self.assertNotIn(b"dispatch_held", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_production_and_registry_health_prometheus_export(self):
+        import importlib.util
+        import io
+        from unittest import mock
+
+        def load_script(name):
+            path = ROOT / "deploy" / "agent" / "docker" / f"{name}.py"
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        prod_health = load_script("production_health")
+        sample = {
+            "ready": True,
+            "role": "api",
+            "tls_expires_within_30d": False,
+            "dispatch_held": False,
+            "restore_pending": True,
+            "queue_age_s": 12,
+            "due": 3,
+            "overdue_leases": 0,
+            "online_workers": 2,
+            "committing": 1,
+            "oldest_grant_s": 4,
+            "approvals_expiring_within_7d": 1,
+        }
+        prom = prod_health.format_prometheus(sample)
+        self.assertIn("# TYPE pipecraft_ready gauge", prom)
+        self.assertIn('pipecraft_ready{role="api"} 1', prom)
+        self.assertIn('pipecraft_dispatch_held{role="api"} 0', prom)
+        self.assertIn('pipecraft_restore_pending{role="api"} 1', prom)
+        self.assertIn('pipecraft_workers_online{role="api"} 2', prom)
+
+        buf = io.StringIO()
+        with mock.patch.object(prod_health, "check", return_value=sample), mock.patch("sys.stdout", buf):
+            self.assertEqual(prod_health.main(["api", "--prometheus"]), 0)
+        self.assertIn('pipecraft_runs_due{role="api"} 3', buf.getvalue())
+
+        buf = io.StringIO()
+        with mock.patch.object(prod_health, "check", side_effect=RuntimeError("secret")), mock.patch("sys.stdout", buf):
+            self.assertEqual(prod_health.main(["console", "--prometheus"]), 1)
+        self.assertEqual(buf.getvalue(), '# TYPE pipecraft_ready gauge\npipecraft_ready{role="console"} 0\n')
+
+        reg_health = load_script("registry_health")
+        if os.path.exists(OPENSSL):
+            import private_registry as pr
+            cert_path = self.root / "reg.pem"
+            key_path = self.root / "reg.key"
+            run_cmd([
+                OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path), "-out", str(cert_path),
+                "-days", "60", "-subj", "/CN=reg-test",
+            ])
+            reg_dir = self.root / "reg-health"
+            reg = pr.Registry(reg_dir).init()
+            with mock.patch("shutil.which", return_value=OPENSSL):
+                data = reg_health.check(root=reg_dir, cert=cert_path, check_socket=False)
+            self.assertTrue(data["ready"])
+            self.assertTrue(data["integrity_ok"])
+            self.assertFalse(data["tls_expires_within_30d"])
+            rprom = reg_health.format_prometheus(data)
+            self.assertIn("# TYPE pipecraft_registry_ready gauge", rprom)
+            self.assertIn("pipecraft_registry_ready 1", rprom)
+            self.assertIn("pipecraft_registry_integrity_ok 1", rprom)
+
+            reg.allow("bad-tok", "ci", ("demo", "qa", "default"), "token", b"1234567890abcdef")
+            with mock.patch("shutil.which", return_value=OPENSSL):
+                with self.assertRaises(RuntimeError):
+                    reg_health.check(root=reg_dir, cert=cert_path, check_socket=False)
+        else:
+            rprom = reg_health.format_prometheus({"ready": False})
+            self.assertEqual(rprom, "# TYPE pipecraft_registry_ready gauge\npipecraft_registry_ready 0\n")
+
 
 if __name__ == "__main__":
     unittest.main()

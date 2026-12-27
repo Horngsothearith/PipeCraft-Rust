@@ -76,7 +76,7 @@ COPY crates/pipecraft-agent/fixtures/orders/project.flow.json ./
 FROM python:3.12-slim@sha256:804ddf3251a60bbf9c92e73b7566c40428d54d0e79d3428194edf40da6521286 AS registry
 WORKDIR /app
 RUN install -d -m 0700 -o 10001 -g 10001 /registry /tls
-COPY tools/agent-control/private_registry.py ./
+COPY tools/agent-control/private_registry.py deploy/agent/docker/registry_health.py ./
 USER 10001:10001
 ENTRYPOINT ["python", "-B", "private_registry.py", "--root", "/registry"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "9444", "--ca", "/tls/ca.pem", "--cert", "/tls/server.pem", "--key", "/tls/server.key"]

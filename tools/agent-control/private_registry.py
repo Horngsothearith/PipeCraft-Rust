@@ -22,6 +22,7 @@ import re
 import signal
 import sqlite3
 import ssl
+import stat
 import sys
 import tempfile
 import threading
@@ -336,10 +337,89 @@ def validate_approval_record(digest, approval_bytes, scope):
     return binding, issued, expires
 
 
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_ALLOWED_FIELDS = (
+    "run_id", "agent", "actor", "actor_role", "digest", "role", "binding", "status", "error_code",
+)
+_AUDIT_SECRET_RE = re.compile(
+    r"(?i)(?:\b(?:password|pwd|secret|token|cookie|csrf|dsn)\s*=|\bbearer\s+|postgres(?:ql)?://|-----BEGIN\s|\bpcu_)"
+)
+
+
+def _safe_audit_value(key, value):
+    if value is None:
+        return None
+    if key == "status":
+        return value if type(value) is int else None
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\r", "").replace("\n", "").replace("\0", "").strip()
+    if not text or len(text) > 128 or _AUDIT_SECRET_RE.search(text):
+        return None
+    return text
+
+
+def _write_audit_file(path_str, line):
+    if os.path.islink(path_str):
+        return
+    if os.name == "posix":
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path_str, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as stream:
+            stream.write(line)
+            stream.flush()
+    else:
+        with open(path_str, "a", encoding="utf-8") as stream:
+            stream.write(line)
+            stream.flush()
+
+
+def emit_audit_event(component, action, *, at=None, level="info", **fields):
+    emit_stdout = os.environ.get("PIPECRAFT_AUDIT_STDOUT") == "1"
+    audit_path = os.environ.get("PIPECRAFT_AUDIT_LOG", "")
+    if not emit_stdout and not audit_path:
+        return
+    record = {
+        "audit": True,
+        "component": str(component),
+        "at": int(time.time() if at is None else at),
+        "action": str(action),
+        "level": level if level in ("info", "warn", "error") else "info",
+    }
+    for key in _AUDIT_ALLOWED_FIELDS:
+        safe = _safe_audit_value(key, fields.get(key))
+        if safe is not None:
+            record[key] = safe
+    line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+    with _AUDIT_LOCK:
+        if emit_stdout:
+            try:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+        if audit_path:
+            try:
+                _write_audit_file(audit_path, line)
+            except OSError:
+                pass
+
+
 def event(db, now, action, principal=None, role=None, digest=None, binding=None):
     db.execute(
         "INSERT INTO events(at, action, principal, role, digest, binding) VALUES (?,?,?,?,?,?)",
         (int(now), action, principal, role, digest, binding),
+    )
+    level = "warn" if action in ("principal_revoked", "approval_revoked") else "info"
+    emit_audit_event(
+        "registry",
+        action,
+        at=now,
+        level=level,
+        actor=principal,
+        role=role,
+        digest=digest,
+        binding=binding,
     )
 
 
@@ -564,6 +644,215 @@ class Registry:
                   digest=digest, binding=binding)
             return {"digest": digest, "binding": binding, "issued": issued,
                     "expires": expires, "approved": True, "idempotent": False}
+
+    def _revoke_approval_tx(self, db, now, digest, scope, binding, actor, role):
+        tenant, environment, pool = scope
+        existing = db.execute(
+            """SELECT 1 FROM approvals
+               WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
+            (digest, tenant, environment, pool, binding),
+        ).fetchone()
+        check(existing is not None, "not_found", 404)
+        db.execute(
+            """DELETE FROM approvals
+               WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
+            (digest, tenant, environment, pool, binding),
+        )
+        app_dir = self._blob_dir(digest) / "approvals"
+        ensure_no_symlink(app_dir)
+        target = app_dir / approval_filename(tenant, environment, pool, binding)
+        ensure_no_symlink(target)
+        if target.exists():
+            check(target.is_file(), "storage_error", 500)
+            target.unlink()
+            sync_dir(app_dir)
+        event(db, now, "approval_revoked", principal=actor, role=role,
+              digest=digest, binding=binding)
+        return {
+            "digest": digest,
+            "tenant": tenant,
+            "environment": environment,
+            "pool": pool,
+            "binding": binding,
+            "revoked": True,
+        }
+
+    def revoke_approval(self, digest, scope, binding, actor="cli", role=None):
+        digest_id(digest)
+        tenant, environment, pool = (identifier(x) for x in scope)
+        binding = identifier(binding, "invalid_binding")
+        with self.transaction() as (db, now):
+            return self._revoke_approval_tx(
+                db, now, digest, (tenant, environment, pool), binding, actor, role
+            )
+
+    def revoke_approval_as(self, who, digest, binding):
+        check(who["role"] == "approver", "forbidden", 403)
+        digest_id(digest)
+        binding = identifier(binding, "invalid_binding")
+        scope = (who["tenant"], who["environment"], who["pool"])
+        with self.authorized(who) as (db, now):
+            return self._revoke_approval_tx(
+                db, now, digest, scope, binding, who["principal"], "approver"
+            )
+
+    def verify_integrity(self):
+        errors = []
+        with self.transaction() as (db, _now):
+            releases = db.execute("SELECT * FROM releases ORDER BY digest").fetchall()
+            approvals = db.execute(
+                "SELECT * FROM approvals ORDER BY digest, tenant, environment, pool, binding"
+            ).fetchall()
+
+        expected_dirs = set()
+        expected_files = {}
+        expected_approvals = {}
+
+        def check_regular_file(path, label):
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                errors.append(f"missing_file:{label}")
+                return None
+            except OSError:
+                errors.append(f"stat_error:{label}")
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"symlink:{label}")
+                return None
+            if not stat.S_ISREG(st.st_mode):
+                errors.append(f"not_regular:{label}")
+                return None
+            if st.st_nlink > 1:
+                errors.append(f"hardlink:{label}")
+                return None
+            try:
+                return path.read_bytes()
+            except OSError:
+                errors.append(f"read_error:{label}")
+                return None
+
+        def check_dir(path, label):
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                errors.append(f"missing_dir:{label}")
+                return False
+            except OSError:
+                errors.append(f"stat_error:{label}")
+                return False
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"symlink:{label}")
+                return False
+            if not stat.S_ISDIR(st.st_mode):
+                errors.append(f"not_dir:{label}")
+                return False
+            return True
+
+        blobs_ok = check_dir(self.blobs, "blobs")
+
+        for rel in releases:
+            digest = rel["digest"]
+            expected_dirs.add(digest)
+            expected = {"project.flow.json", "release.json"}
+            if rel["has_connections"]:
+                expected.add("connections.json")
+            expected_files[digest] = expected
+            bdir = self.blobs / digest
+            if not blobs_ok or not check_dir(bdir, f"blobs/{digest}"):
+                continue
+            proj = check_regular_file(bdir / "project.flow.json", f"{digest}/project.flow.json")
+            if proj is not None:
+                if len(proj) != rel["project_size"] or sha256_hex(proj) != digest:
+                    errors.append(f"hash_mismatch:{digest}/project.flow.json")
+            rel_raw = check_regular_file(bdir / "release.json", f"{digest}/release.json")
+            expected_conn_sha = None
+            if rel_raw is not None:
+                try:
+                    rel_obj = parse_strict_json(rel_raw)
+                    rec = rel_obj["record"] if isinstance(rel_obj, dict) else None
+                    if (
+                        not isinstance(rec, dict)
+                        or rec.get("digest") != digest
+                        or rec.get("runtime") != rel["runtime"]
+                    ):
+                        errors.append(f"manifest_mismatch:{digest}/release.json")
+                    else:
+                        expected_conn_sha = rec.get("connections_sha256")
+                        if bool(expected_conn_sha is not None) != bool(rel["has_connections"]):
+                            errors.append(f"manifest_mismatch:{digest}/release.json")
+                except Error:
+                    errors.append(f"invalid_manifest:{digest}/release.json")
+            if rel["has_connections"]:
+                conn = check_regular_file(bdir / "connections.json", f"{digest}/connections.json")
+                if conn is not None and expected_conn_sha is not None:
+                    if sha256_hex(conn) != expected_conn_sha:
+                        errors.append(f"hash_mismatch:{digest}/connections.json")
+
+        for app in approvals:
+            digest = app["digest"]
+            fname = approval_filename(app["tenant"], app["environment"], app["pool"], app["binding"])
+            expected_approvals.setdefault(digest, set()).add(fname)
+            if not blobs_ok:
+                continue
+            app_dir = self.blobs / digest / "approvals"
+            if not check_dir(app_dir, f"{digest}/approvals"):
+                continue
+            data = check_regular_file(app_dir / fname, f"{digest}/approvals/{fname}")
+            if data is not None and sha256_hex(data) != app["sha256"]:
+                errors.append(f"hash_mismatch:{digest}/approvals/{fname}")
+
+        if blobs_ok:
+            for entry in sorted(self.blobs.iterdir(), key=lambda p: p.name):
+                try:
+                    st = os.lstat(entry)
+                except OSError:
+                    errors.append(f"stat_error:blobs/{entry.name}")
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    errors.append(f"symlink:blobs/{entry.name}")
+                    continue
+                if entry.name not in expected_dirs:
+                    errors.append(f"orphan_blob:{entry.name}")
+                    continue
+                if not stat.S_ISDIR(st.st_mode):
+                    errors.append(f"not_dir:blobs/{entry.name}")
+                    continue
+                digest = entry.name
+                allowed = expected_files[digest]
+                for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                    try:
+                        cst = os.lstat(child)
+                    except OSError:
+                        errors.append(f"stat_error:{digest}/{child.name}")
+                        continue
+                    if stat.S_ISLNK(cst.st_mode):
+                        errors.append(f"symlink:{digest}/{child.name}")
+                        continue
+                    if child.name == "approvals":
+                        if not stat.S_ISDIR(cst.st_mode):
+                            errors.append(f"not_dir:{digest}/approvals")
+                            continue
+                        allowed_apps = expected_approvals.get(digest, set())
+                        for app_entry in sorted(child.iterdir(), key=lambda p: p.name):
+                            try:
+                                ast = os.lstat(app_entry)
+                            except OSError:
+                                errors.append(f"stat_error:{digest}/approvals/{app_entry.name}")
+                                continue
+                            if stat.S_ISLNK(ast.st_mode):
+                                errors.append(f"symlink:{digest}/approvals/{app_entry.name}")
+                            elif app_entry.name not in allowed_apps:
+                                errors.append(f"orphan_approval:{digest}/{app_entry.name}")
+                    elif child.name not in allowed:
+                        errors.append(f"orphan_file:{digest}/{child.name}")
+
+        return {
+            "ok": len(errors) == 0,
+            "releases": len(releases),
+            "approvals": len(approvals),
+            "errors": errors,
+        }
 
     def list_releases(self, who, limit=200):
         check(who["role"] in ("ci", "approver"), "forbidden", 403)
@@ -800,6 +1089,14 @@ class Handler(BaseHTTPRequestHandler):
             self._read_body(0)
             return ("json", 200, reg.list_releases(who))
 
+        del_match = re.fullmatch(r"/releases/([a-f0-9]{64})/approvals/([a-z0-9][a-z0-9_-]{0,63})", self.path)
+        if del_match is not None:
+            check(self.command == "DELETE", "wrong_method", 405)
+            self._read_body(0)
+            digest, binding = del_match.groups()
+            identifier(binding, "invalid_binding")
+            return ("json", 200, reg.revoke_approval_as(who, digest, binding))
+
         match = re.fullmatch(r"/releases/([a-f0-9]{64})(?:/([a-z0-9._-]+))?", self.path)
         check(match is not None, "not_found", 404)
         digest, filename = match.groups()
@@ -859,6 +1156,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = _handle
     do_POST = _handle
     do_PUT = _handle
+    do_DELETE = _handle
 
 
 class Server(ThreadingHTTPServer):
@@ -944,6 +1242,13 @@ def main(argv=None):
     p_rev = sub.add_parser("revoke", help="Revoke an enrolled identity")
     p_rev.add_argument("--name", required=True)
 
+    p_rev_app = sub.add_parser("revoke-approval", help="Revoke a stored release approval")
+    p_rev_app.add_argument("--digest", required=True)
+    _add_scope(p_rev_app)
+    p_rev_app.add_argument("--binding", default="v1")
+
+    sub.add_parser("verify", help="Verify registry database and blob integrity")
+
     sub.add_parser("principals", help="List enrolled identities")
 
     p_rel = sub.add_parser("releases", help="List stored releases")
@@ -992,6 +1297,14 @@ def main(argv=None):
             print(json.dumps(result))
         elif args.command == "revoke":
             print(json.dumps(reg.revoke(args.name)))
+        elif args.command == "revoke-approval":
+            print(json.dumps(reg.revoke_approval(
+                args.digest, (args.tenant, args.environment, args.pool), args.binding
+            )))
+        elif args.command == "verify":
+            result = reg.verify_integrity()
+            print(json.dumps(result))
+            return 0 if result["ok"] else 1
         elif args.command == "principals":
             print(json.dumps(reg.principals()))
         elif args.command == "releases":

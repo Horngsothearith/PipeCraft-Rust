@@ -28,7 +28,7 @@ Export applies the worker policy before and after normalization. It upgrades leg
 
 The design contains no workspace files, CSV rows, saved DB profiles, connection credentials, session tokens, signing keys or approval records. The exporter blocks pasted tables, unsupported graph settings, absolute file inputs, unresolved variables and common credential or connection-string patterns. Arbitrary strings, SQL and expressions can still contain sensitive literals. Review those before sharing the file.
 
-For scheduled database jobs use distinct logical bindings for the source and destination. Configure actual connections privately on the worker. Use **Show error** and either **Append rows** or **Upsert by key**. The latter requires a private PostgreSQL worker and one non-null unique integer column. See [keyed updates](../../deploy/agent/DATABASE.md#optional-keyed-updates) for privileges, conflicts and replay behavior.
+For scheduled database jobs use distinct logical bindings for the source and destination. Configure actual connections privately on the worker. Use **Show error** and either **Append rows** or **Upsert by key**. The latter requires a private PostgreSQL worker and 1–8 non-null unique key columns (comma-separated; `int2`, `int4`, `int8`, `uuid`, `text`, `varchar`, `bpchar`, or `date`). See [keyed updates](../../deploy/agent/DATABASE.md#optional-keyed-updates) for privileges, conflicts and replay behavior.
 
 ## Release handoff
 

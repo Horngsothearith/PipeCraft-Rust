@@ -451,6 +451,19 @@ fn api_error_message(status: reqwest::StatusCode, body: &str) -> String {
         Some("invalid_credentials") => "Invalid username, password, or token.".into(),
         Some("unauthorized") => "Session expired or unauthorized. Please sign in again.".into(),
         Some("forbidden") => "Your role does not have permission for this action.".into(),
+        Some("login_rate_limited") => {
+            "Too many sign-in attempts. Please wait a moment and try again.".into()
+        }
+        Some("dispatch_held") => "Job dispatch is currently held by an administrator.".into(),
+        Some("audit_policy_managed_externally") => {
+            "Audit policy is managed externally and cannot be changed here.".into()
+        }
+        Some("postgres_unavailable") => {
+            "Control Center database is temporarily unavailable. Please try again shortly.".into()
+        }
+        Some("invalid_password") => {
+            "Password does not meet the Control Center password policy.".into()
+        }
         Some("config_version_conflict") => {
             "Remote configuration changed since last refresh. Click Refresh and retry.".into()
         }
@@ -461,6 +474,39 @@ fn api_error_message(status: reqwest::StatusCode, body: &str) -> String {
         Some(other) => format!("Control Center error ({status}): {other}"),
         None => format!("Control Center request failed (HTTP {status})."),
     }
+}
+
+pub const NAMED_ACCOUNTS_ONLY_MESSAGE: &str =
+    "This production console requires an individual username and password. Shared operator tokens are disabled.";
+
+#[derive(Deserialize)]
+struct SessionProbeResponse {
+    #[serde(default)]
+    named_accounts_only: bool,
+}
+
+/// Probe `/api/auth/session` to detect whether the console enforces named individual accounts.
+pub fn probe_named_accounts_only(
+    workspace: &Workspace,
+    console_url: &str,
+    ca_cert_path: &str,
+    compose_file: &str,
+) -> bool {
+    let Ok((client, base_url)) =
+        build_client(workspace, console_url, ca_cert_path, compose_file)
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(format!("{base_url}/api/auth/session")).send() else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.text()
+        .ok()
+        .and_then(|t| serde_json::from_str::<SessionProbeResponse>(&t).ok())
+        .is_some_and(|p| p.named_accounts_only)
 }
 
 pub fn login_with_password(
@@ -1164,6 +1210,62 @@ mod tests {
         assert!(ws.read_saved().contains("map"));
         assert!(ws.read_saved_references().contains("tMap"));
 
+        drop(ws);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_error_messages_cover_production_codes() {
+        let cases = [
+            ("login_rate_limited", "Too many sign-in attempts"),
+            ("dispatch_held", "currently held"),
+            ("audit_policy_managed_externally", "managed externally"),
+            ("postgres_unavailable", "database is temporarily unavailable"),
+            ("invalid_password", "password policy"),
+        ];
+        for (code, expected) in cases {
+            let body = json!({ "error": code }).to_string();
+            let msg = api_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(
+                msg.contains(expected),
+                "code {code} produced unexpected message: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_named_accounts_only_reads_session_flag() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+        };
+        let (dir, ws) = temp_workspace("named-probe");
+        for (body, expected) in [
+            (r#"{"authenticated":false,"named_accounts_only":true}"#, true),
+            (r#"{"authenticated":false,"allow_dev_tokens":true}"#, false),
+        ] {
+            let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}", socket.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = socket.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                }
+                assert!(req.starts_with("GET /api/auth/session "));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            assert_eq!(probe_named_accounts_only(&ws, &url, "", ""), expected);
+            server.join().unwrap();
+        }
         drop(ws);
         let _ = fs::remove_dir_all(&dir);
     }

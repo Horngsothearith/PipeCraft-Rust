@@ -137,7 +137,23 @@ fn validates_production_database_policy_even_if_local_development_accepts_it() {
         assert!(Design::for_local_development(&bytes, "db", bundle).is_err());
     }
     source["steps"][1]["values"][5] = json!("id, other");
-    assert!(Design::prepare(&serde_json::to_vec(&source).unwrap(), "db").is_err());
+    let comp_design = Design::prepare(&serde_json::to_vec(&source).unwrap(), "db").unwrap();
+    let comp_parsed: serde_json::Value = serde_json::from_str(comp_design.json()).unwrap();
+    assert_eq!(comp_parsed["steps"][1]["values"][5], "id, other");
+    for bad_key in [
+        "id, id",
+        "id, ",
+        ", id",
+        "id, , other",
+        "id, public.other",
+        "a, b, c, d, e, f, g, h, i",
+    ] {
+        source["steps"][1]["values"][5] = json!(bad_key);
+        assert!(
+            Design::prepare(&serde_json::to_vec(&source).unwrap(), "db").is_err(),
+            "expected key rejection for {bad_key:?}"
+        );
+    }
 }
 
 #[test]

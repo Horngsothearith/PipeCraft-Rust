@@ -166,11 +166,32 @@ pub fn check_target(table: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_key(key: &str) -> Result<(), String> {
-    if key != key.trim() || key.len() > 63 || key.contains('.') || validate_table_name(key).is_err() {
-        return Err("Provide one exact PostgreSQL key column name.".into());
+pub fn parse_keys(raw: &str) -> Result<Vec<String>, String> {
+    const ERR: &str = "Provide 1 to 8 distinct exact PostgreSQL key column names.";
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(ERR.into());
     }
-    Ok(())
+    let mut keys = Vec::new();
+    for segment in raw.split(',') {
+        let name = segment.trim();
+        if name.is_empty()
+            || name.len() > 63
+            || name.contains('.')
+            || validate_table_name(name).is_err()
+            || keys.iter().any(|existing: &String| existing == name)
+        {
+            return Err(ERR.into());
+        }
+        keys.push(name.to_string());
+    }
+    if keys.is_empty() || keys.len() > 8 {
+        return Err(ERR.into());
+    }
+    Ok(keys)
+}
+
+pub fn check_key(key: &str) -> Result<(), String> {
+    parse_keys(key).map(|_| ())
 }
 
 fn csv_name(file: &str) -> Result<(), String> {

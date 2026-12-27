@@ -377,3 +377,54 @@ pub(super) fn spawn(exe: &Path, attempt: &Path, memory: u64, timeout: u64) -> io
     }
     command.spawn().map(Process)
 }
+
+pub(super) fn spawn_db(
+    exe: &Path,
+    attempt: &Path,
+    args: &[std::ffi::OsString],
+    env: &[(String, std::ffi::OsString)],
+    _memory_mb: u64,
+    timeout: u64,
+) -> io::Result<Process> {
+    let parent = std::process::id() as libc::pid_t;
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .current_dir(attempt)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    // SAFETY: after fork only direct syscalls and simple stack operations.
+    // Do not clamp RLIMIT_AS tightly because unixODBC/libpq/OpenSSL map large virtual arenas.
+    unsafe {
+        command.pre_exec(move || {
+            checked(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) as _)?;
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            checked(libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ))?;
+            for (resource, max) in [
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_CPU, timeout.saturating_mul(3)),
+                (libc::RLIMIT_NOFILE, 256),
+            ] {
+                let limit = libc::rlimit {
+                    rlim_cur: max,
+                    rlim_max: max,
+                };
+                checked(libc::setrlimit(resource, &limit) as _)?;
+            }
+            checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _)?;
+            Ok(())
+        });
+    }
+    command.spawn().map(Process)
+}

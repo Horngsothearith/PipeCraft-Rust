@@ -475,6 +475,47 @@ class ControlCenterService:
             return {"server_time": int(now), "private_registry": False,
                     "artifacts": [control.safe_artifact_row(r) for r in rows]}
 
+    def authority_status(self):
+        control.check(self.ledger.private_mode, "not_found", 404)
+        with self.ledger.transaction(operation="inspect") as (db, now):
+            authority = getattr(db, "authority", None) or {}
+            pinned_volumes = db.execute(
+                "SELECT COUNT(*) AS n FROM agents WHERE volume IS NOT NULL"
+            ).fetchone()["n"]
+            committing_runs = db.execute(
+                "SELECT COUNT(*) AS n FROM runs WHERE state='committing'"
+            ).fetchone()["n"]
+            expiring_approvals_7d = db.execute(
+                "SELECT COUNT(*) AS n FROM release_catalog WHERE enabled=1 AND expires<=?",
+                (now + 7 * 86400,),
+            ).fetchone()["n"]
+            return {
+                "production": authority.get("authority_id") is not None,
+                "held": bool(authority.get("held", False)),
+                "restore_pending": bool(authority.get("restore_pending", False)),
+                "pinned_volumes": int(pinned_volumes),
+                "committing_runs": int(committing_runs),
+                "expiring_approvals_7d": int(expiring_approvals_7d),
+            }
+
+    def revoke_release(self, body):
+        control.check(self.ledger.private_mode, "not_found", 404)
+        control.check(isinstance(body, dict))
+        tenant = control.identifier(body.get("tenant"))
+        environment = control.identifier(body.get("environment"))
+        pool = control.identifier(body.get("pool"))
+        binding = control.identifier(body.get("binding"))
+        release_id = control.identifier(body.get("release_id"))
+        with self.ledger.transaction() as (db, now):
+            result = db.execute(
+                """UPDATE release_catalog SET enabled=0
+                   WHERE tenant=? AND environment=? AND pool=? AND binding=? AND release_id=?""",
+                (tenant, environment, pool, binding, release_id),
+            )
+            control.check(result.rowcount, "not_found", 404)
+            control.event(db, now, "release_revoked", resource=release_id, details={"binding": binding})
+            return {"revoked": True, "release_id": release_id, "binding": binding}
+
     def get_artifact(self, digest):
         control.check(not self.ledger.private_mode, "not_found", 404)
         control.check(control.matches(control.DIGEST, digest), "invalid_digest")
@@ -905,7 +946,7 @@ class ControlCenterService:
         username = principal_key[5:]
         if not control.matches(control.ID, username):
             return None
-        with self._open_readonly_or_tick() as (db, _):
+        with self.ledger.transaction(operation="inspect") as (db, _):
             row = db.execute(
                 """SELECT u.*, r.name AS role_name, r.permissions_json AS role_perms
                    FROM users u JOIN roles r ON r.role_id=u.role_id
@@ -1661,8 +1702,22 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     and api_path in log_store.POLLING_CONSOLE_PATHS
                     and status < 400
                 )
+            now_f = time.time()
+            try:
+                control.emit_audit_event(
+                    "console",
+                    action,
+                    at=now_f,
+                    level=level,
+                    actor=actor,
+                    actor_role=actor_role,
+                    status=status,
+                    error_code=error_code,
+                )
+            except Exception:
+                pass
             self.server.service.ledger.log_sink.write_batch_safe([log_store.normalize_entry({
-                "at_f": time.time(),
+                "at_f": now_f,
                 "level": level,
                 "source": "control_center",
                 "category": category,
@@ -1980,6 +2035,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 ))
             if path == "/api/overview":
                 return self.reply_json(200, svc.overview())
+            if path == "/api/authority":
+                return self.reply_json(200, svc.authority_status())
             if path == "/api/agents":
                 return self.reply_json(200, svc.list_agents())
             if path == "/api/runs":
@@ -2123,6 +2180,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if path == "/api/jobs":
                 self._require_auth(require_csrf=True, permission="jobs:write")
                 return self.reply_json(200, svc.register_job(self._read_json()))
+            if path == "/api/releases/revoke":
+                self._require_auth(require_csrf=True, permission="jobs:write")
+                return self.reply_json(200, svc.revoke_release(self._read_json()))
             if path == "/api/artifacts":
                 self._require_auth(require_csrf=True, permission="artifacts:write")
                 return self.reply_json(200, svc.push_artifact(self._read_json()))

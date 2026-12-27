@@ -51,12 +51,17 @@ fn sign<T: Serialize>(domain: &str, record: T, key: &Ed25519KeyPair) -> Result<S
     Ok(Signed { record, signature })
 }
 
-fn verify<T: Serialize>(domain: &str, signed: &Signed<T>, public: &[u8]) -> Result<()> {
+fn verify<T: Serialize>(domain: &str, signed: &Signed<T>, keys: &[[u8; 32]]) -> Result<()> {
     let sig = unhex::<64>(&signed.signature)?;
-    signature::UnparsedPublicKey::new(&signature::ED25519, public)
-        .verify(&message(domain, &signed.record)?, &sig)
-        .ok()
-        .context("signature verification failed")?;
+    let msg = message(domain, &signed.record)?;
+    ensure!(
+        keys.iter().any(|public| {
+            signature::UnparsedPublicKey::new(&signature::ED25519, public)
+                .verify(&msg, &sig)
+                .is_ok()
+        }),
+        "signature verification failed"
+    );
     Ok(())
 }
 
@@ -106,10 +111,20 @@ fn registry(state: &Store, digest: &str) -> Result<PathBuf> {
     Ok(state.root.join("registry").join(digest))
 }
 
+fn release_keys(state: &Store) -> Result<Vec<[u8; 32]>> {
+    let keys = state.trust_keys("release.pub")?;
+    if state.root.join("trust/approval.pub").try_exists()? {
+        let approval = state.trust_keys("approval.pub")?;
+        check_disjoint_keys(&keys, &approval)?;
+    }
+    Ok(keys)
+}
+
 pub fn pack(state: &Store, project: &[u8], key: &Ed25519KeyPair) -> Result<String> {
     let plan = policy::validate(project).map_err(anyhow::Error::msg)?;
+    let trusted = release_keys(state)?;
     ensure!(
-        state.trust("release.pub", 32)? == key.public_key().as_ref(),
+        trusted.iter().any(|k| k.as_slice() == key.public_key().as_ref()),
         "untrusted release key"
     );
     let digest = sha(project);
@@ -163,7 +178,7 @@ fn load_release(state: &Store, digest: &str) -> Result<Release> {
 
 fn read_release(state: &Store, digest: &str, dir: &Path) -> Result<(Release, Signed<Manifest>)> {
     let signed: Signed<Manifest> = load(&dir.join("release.json"))?;
-    verify("release", &signed, &state.trust("release.pub", 32)?)?;
+    verify("release", &signed, &release_keys(state)?)?;
     let record = &signed.record;
     ensure!(
         !state.cfg.uses_private_registry() || record.connections_sha256.is_none(),
@@ -212,13 +227,11 @@ fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn approval_key(state: &Store) -> Result<Vec<u8>> {
-    let key = state.trust("approval.pub", 32)?;
-    ensure!(
-        key.len() == 32 && key != state.trust("release.pub", 32)?,
-        "use separate release and approval keys"
-    );
-    Ok(key)
+fn approval_keys(state: &Store) -> Result<Vec<[u8; 32]>> {
+    let approval = state.trust_keys("approval.pub")?;
+    let release = state.trust_keys("release.pub")?;
+    check_disjoint_keys(&release, &approval)?;
+    Ok(approval)
 }
 
 const MAX_TTL: u64 = 366 * 86400;
@@ -230,7 +243,9 @@ pub fn approve(state: &Store, digest: &str, key: &Ed25519KeyPair, ttl: u64) -> R
     );
     load_release(state, digest)?;
     ensure!(
-        key.public_key().as_ref() == approval_key(state)?,
+        approval_keys(state)?
+            .iter()
+            .any(|k| k.as_slice() == key.public_key().as_ref()),
         "untrusted approval key"
     );
     let issued = now()?;
@@ -261,7 +276,7 @@ fn read_approval(
     dir: &Path,
 ) -> Result<Signed<Approval>> {
     let signed: Signed<Approval> = load(&dir.join("approval.json"))?;
-    verify("deployment", &signed, &approval_key(state)?)?;
+    verify("deployment", &signed, &approval_keys(state)?)?;
     let record = &signed.record;
     ensure!(
         record.digest == digest
@@ -419,7 +434,7 @@ pub fn publish<'a>(
     let path = dir.join("approval.json");
     if path.try_exists()? {
         let previous: Signed<Approval> = load(&path)?;
-        verify("deployment", &previous, &approval_key(state)?)?;
+        verify("deployment", &previous, &approval_keys(state)?)?;
         ensure!(
             previous.record.scope == state.cfg.scope && previous.record.digest == digest,
             "use a separate registry per deployment scope and binding"
@@ -441,9 +456,241 @@ pub fn publish<'a>(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TrustRole {
+    Release,
+    Approval,
+}
+
+impl TrustRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Approval => "approval",
+        }
+    }
+
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Release => "release.pub",
+            Self::Approval => "approval.pub",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Release => Self::Approval,
+            Self::Approval => Self::Release,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TrustAction {
+    List,
+    Add,
+    Remove,
+}
+
+pub fn manage_trust_keys(
+    state: &Store,
+    role: TrustRole,
+    action: TrustAction,
+    public: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let role_file = role.file_name();
+    let role_path = state.root.join("trust").join(role_file);
+    let other_file = role.other().file_name();
+    let other_path = state.root.join("trust").join(other_file);
+
+    let read_single_pub = |path: &Path| -> Result<[u8; 32]> {
+        let bytes = read_limited(&absolute(path)?, 32)?;
+        let parsed = parse_trust_keys(&bytes)?;
+        ensure!(parsed.len() == 1, "expected one raw 32-byte public key");
+        Ok(parsed[0])
+    };
+
+    match action {
+        TrustAction::List => {
+            ensure!(public.is_none(), "--public is not used with --action list");
+            let keys = state.trust_keys(role_file)?;
+            let fingerprints: Vec<String> = keys.iter().map(key_fingerprint).collect();
+            Ok(serde_json::json!({
+                "role": role.as_str(),
+                "count": keys.len(),
+                "fingerprints": fingerprints,
+            }))
+        }
+        TrustAction::Add => {
+            let new_key = read_single_pub(public.context("--public is required for add")?)?;
+            let mut keys = if role_path.try_exists()? {
+                state.trust_keys(role_file)?
+            } else {
+                Vec::new()
+            };
+            ensure!(keys.len() < 4, "trust keyring cannot exceed 4 keys");
+            ensure!(!keys.contains(&new_key), "duplicate trust key is not allowed");
+            if other_path.try_exists()? {
+                let other_keys = state.trust_keys(other_file)?;
+                ensure!(
+                    !other_keys.contains(&new_key),
+                    "use separate release and approval keys"
+                );
+            }
+            let added = key_fingerprint(&new_key);
+            keys.push(new_key);
+            let mut raw = Vec::with_capacity(keys.len() * 32);
+            for k in &keys {
+                raw.extend_from_slice(k);
+            }
+            write(&role_path, &raw, true)?;
+            let fingerprints: Vec<String> = keys.iter().map(key_fingerprint).collect();
+            Ok(serde_json::json!({
+                "role": role.as_str(),
+                "action": "add",
+                "count": keys.len(),
+                "added": added,
+                "fingerprints": fingerprints,
+            }))
+        }
+        TrustAction::Remove => {
+            let target_key = read_single_pub(public.context("--public is required for remove")?)?;
+            let mut keys = state.trust_keys(role_file)?;
+            let pos = keys
+                .iter()
+                .position(|k| k == &target_key)
+                .context("trust key not found in keyring")?;
+            ensure!(keys.len() > 1, "cannot remove the last trust key");
+            let removed = key_fingerprint(&target_key);
+            keys.remove(pos);
+            let mut raw = Vec::with_capacity(keys.len() * 32);
+            for k in &keys {
+                raw.extend_from_slice(k);
+            }
+            write(&role_path, &raw, true)?;
+            let fingerprints: Vec<String> = keys.iter().map(key_fingerprint).collect();
+            Ok(serde_json::json!({
+                "role": role.as_str(),
+                "action": "remove",
+                "count": keys.len(),
+                "removed": removed,
+                "fingerprints": fingerprints,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_downtime_key_rotation_for_release_and_approval_keys() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pc-rot-{}", nonce()?));
+        let scope = Scope {
+            tenant: "test".into(),
+            environment: "qa".into(),
+            pool: "default".into(),
+            binding: "v1".into(),
+        };
+        let store = Store::init(&dir, Config::new("node1".into(), scope, None, false))?;
+        let (_, rel_old) = generate()?;
+        let (_, rel_new) = generate()?;
+        let (_, app_old) = generate()?;
+        let (_, app_new) = generate()?;
+        let (_, extra1) = generate()?;
+        let (_, extra2) = generate()?;
+        let (_, extra3) = generate()?;
+
+        let write_pub = |name: &str, key: &Ed25519KeyPair| -> Result<PathBuf> {
+            let p = dir.join(name);
+            write(&p, key.public_key().as_ref(), true)?;
+            Ok(p)
+        };
+        let rel_old_pub = write_pub("rel_old.pub", &rel_old)?;
+        let rel_new_pub = write_pub("rel_new.pub", &rel_new)?;
+        let app_old_pub = write_pub("app_old.pub", &app_old)?;
+        let app_new_pub = write_pub("app_new.pub", &app_new)?;
+        let extra1_pub = write_pub("extra1.pub", &extra1)?;
+        let extra2_pub = write_pub("extra2.pub", &extra2)?;
+        let extra3_pub = write_pub("extra3.pub", &extra3)?;
+        let zero_pub = dir.join("zero.pub");
+        write(&zero_pub, &[0u8; 32], true)?;
+
+        // Bootstrap with old release and approval keys.
+        write(&dir.join("trust/release.pub"), rel_old.public_key().as_ref(), false)?;
+        write(&dir.join("trust/approval.pub"), app_old.public_key().as_ref(), false)?;
+
+        // Cannot remove the last key, add duplicate, add zero key, or overlap roles.
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Remove, Some(&rel_old_pub)).is_err());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&rel_old_pub)).is_err());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&zero_pub)).is_err());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&app_old_pub)).is_err());
+        assert!(manage_trust_keys(&store, TrustRole::Approval, TrustAction::Add, Some(&rel_old_pub)).is_err());
+
+        let orders = include_bytes!("../fixtures/orders/project.flow.json");
+        let mut orders_v2_json: serde_json::Value = serde_json::from_slice(orders)?;
+        orders_v2_json["name"] = serde_json::json!("Orders v2");
+        let orders_v2 = serde_json::to_vec(&orders_v2_json)?;
+        let digest_old = pack(&store, orders, &rel_old)?;
+        approve(&store, &digest_old, &app_old, 3600)?;
+        assert!(check(&store, &digest_old, "v1").is_ok());
+
+        // Overlap window: add new release and approval keys alongside old keys.
+        let added_rel = manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&rel_new_pub))?;
+        assert_eq!(added_rel["count"], 2);
+        let added_app = manage_trust_keys(&store, TrustRole::Approval, TrustAction::Add, Some(&app_new_pub))?;
+        assert_eq!(added_app["count"], 2);
+        assert_eq!(manage_trust_keys(&store, TrustRole::Release, TrustAction::List, None)?["count"], 2);
+
+        // Both old and new release/approval signatures are accepted during overlap.
+        assert!(check(&store, &digest_old, "v1").is_ok());
+        let digest_new = pack(&store, &orders_v2, &rel_new)?;
+        approve(&store, &digest_new, &app_new, 3600)?;
+        assert!(check(&store, &digest_new, "v1").is_ok());
+        approve(&store, &digest_old, &app_new, 3600)?;
+        assert!(check(&store, &digest_old, "v1").is_ok());
+
+        // Enforce 4-key ceiling.
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&extra1_pub)).is_ok());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&extra2_pub)).is_ok());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Add, Some(&extra3_pub)).is_err());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Remove, Some(&extra1_pub)).is_ok());
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Remove, Some(&extra2_pub)).is_ok());
+
+        // Drop old approval key: old approval rejected, new approval accepted.
+        approve(&store, &digest_old, &app_old, 3600)?;
+        assert!(manage_trust_keys(&store, TrustRole::Approval, TrustAction::Remove, Some(&app_old_pub)).is_ok());
+        assert!(check(&store, &digest_old, "v1").is_err());
+        assert!(approve(&store, &digest_old, &app_old, 3600).is_err());
+        approve(&store, &digest_old, &app_new, 3600)?;
+        assert!(check(&store, &digest_old, "v1").is_ok());
+
+        // Drop old release key: old release signature rejected, new release accepted.
+        assert!(manage_trust_keys(&store, TrustRole::Release, TrustAction::Remove, Some(&rel_old_pub)).is_ok());
+        assert!(check(&store, &digest_old, "v1").is_err());
+        let _ = std::fs::remove_dir_all(&dir.join("registry").join(&digest_old));
+        assert!(pack(&store, orders, &rel_old).is_err());
+        assert!(check(&store, &digest_new, "v1").is_ok());
+
+        // Cross-role overlap in raw keyring files is rejected.
+        let mut poisoned = Vec::with_capacity(64);
+        poisoned.extend_from_slice(rel_new.public_key().as_ref());
+        poisoned.extend_from_slice(app_new.public_key().as_ref());
+        write(&dir.join("trust/approval.pub"), &poisoned, true)?;
+        assert!(check(&store, &digest_new, "v1").is_err());
+        assert!(approve(&store, &digest_new, &app_new, 3600).is_err());
+
+        // Duplicate key in raw keyring file is rejected.
+        let mut dup = Vec::with_capacity(64);
+        dup.extend_from_slice(rel_new.public_key().as_ref());
+        dup.extend_from_slice(rel_new.public_key().as_ref());
+        write(&dir.join("trust/release.pub"), &dup, true)?;
+        assert!(store.trust_keys("release.pub").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn csv_omits_db_bindings_and_db_manifest_roundtrips_sorted() -> Result<()> {

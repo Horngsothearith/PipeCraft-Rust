@@ -191,20 +191,21 @@ class DatabasePublisher(unittest.TestCase):
     def once(self, fail=False):
         return self.agent("serve", "--config", CONFIG, "--once", fail=fail)
 
-    def launch(self, name, *, limit=1001, target="dbOutput", approve=True, writer=None, query=QUERY):
+    def launch(self, name, *, limit=1001, target="dbOutput", approve=True, writer=None, query=QUERY,
+               filter_col="id", filter_val="2", key_path="/tmp/release.key"):
         writer = writer or ["publisher", "public.exported", "Append rows", "111", "Show error"]
         project = {
             "version": 2, "name": "Private snapshot " + name,
             "steps": [
                 {"component": "dbInput", "values": ["reader", query, str(limit)], "key": "source"},
-                {"component": "filter", "values": ["id", "Does not equal", "2"], "key": "keep"},
+                {"component": "filter", "values": [filter_col, "Does not equal", filter_val], "key": "keep"},
                 {"component": target, "values": writer if target == "dbOutput" else ["records", "CSV"], "key": "out"},
             ],
             "links": [{"from": "source", "to": "keep"}, {"from": "keep", "to": "out"}]
         }
         write_file(self.ci, "/tmp/project.json", json.dumps(project))
         digest = json.loads(docker("exec", self.ci, "pipecraft-agent", "pack", "--config", CONFIG,
-                                   "--project", "/tmp/project.json", "--key", "/tmp/release.key"))["digest"]
+                                   "--project", "/tmp/project.json", "--key", key_path))["digest"]
         docker("exec", self.ci, "pipecraft-agent", "publish-private", "--config", CONFIG,
                "--digest", digest, "--from", "/state/registry/" + digest, "--registry-url", REGISTRY)
         if approve:
@@ -393,6 +394,122 @@ for sentinel in (b'private-payload', b'publishonly', b'sourceonly', b'public.exp
         self.assertEqual(self.sql("SELECT count(*) FROM keyed"), "1002")
         self.assertEqual(self.sql("SELECT count(*) FROM pipecraft.receipts "
                                   "WHERE output_id='db:publisher/public.keyed'"), "2")
+
+    def test_05_composite_uuid_text_upsert_and_key_rotation(self):
+        self.sql("""
+            CREATE TABLE public.comp_src(tenant_code text NOT NULL, order_uuid uuid NOT NULL, payload text);
+            INSERT INTO public.comp_src VALUES
+                ('acme', '11111111-1111-4111-8111-111111111111', 'v1-a'),
+                ('acme', '22222222-2222-4222-8222-222222222222', 'v1-b'),
+                ('skip', '33333333-3333-4333-8333-333333333333', 'ignored');
+            CREATE TABLE public.comp_dst(
+                tenant_code text NOT NULL,
+                order_uuid uuid NOT NULL,
+                payload text,
+                PRIMARY KEY (tenant_code, order_uuid)
+            );
+            INSERT INTO public.comp_dst VALUES
+                ('acme', '11111111-1111-4111-8111-111111111111', 'old-a'),
+                ('other', '99999999-9999-4999-8999-999999999999', 'untouched');
+            GRANT SELECT ON public.comp_src TO pc_reader;
+            GRANT SELECT, INSERT, UPDATE (payload) ON public.comp_dst TO pc_writer;
+        """)
+        writer = ["publisher", "public.comp_dst", "Upsert by key", "50", "Show error", "tenant_code, order_uuid"]
+        query = "SELECT tenant_code, order_uuid, payload FROM public.comp_src ORDER BY tenant_code, order_uuid"
+
+        def comp_state():
+            return self.sql("SELECT string_agg(tenant_code || ':' || payload, ',' ORDER BY tenant_code, order_uuid) FROM public.comp_dst")
+
+        def reject_comp(name, bad_query):
+            self.launch(name, writer=writer, query=bad_query, filter_col="tenant_code", filter_val="skip")
+            self.once(fail=True)
+            self.assertEqual(self.admin("show", "--run-id", name)["code"], "validation_error")
+            self.assertEqual(comp_state(), "acme:old-a,other:untouched")
+
+        # Reject blank text key, malformed UUID, case-duplicate UUID, and composite duplicate before permit.
+        reject_comp("comp-blank-tenant", "SELECT '' AS tenant_code, '44444444-4444-4444-8444-444444444444' AS order_uuid, 'bad' AS payload")
+        reject_comp("comp-bad-uuid", "SELECT 'acme' AS tenant_code, 'not-a-uuid' AS order_uuid, 'bad' AS payload")
+        reject_comp("comp-dup-uuid-case",
+                    "SELECT 'acme' AS tenant_code, '11111111-1111-4111-8111-111111111111' AS order_uuid, 'a' AS payload "
+                    "UNION ALL SELECT 'acme', '11111111111141118111111111111111', 'b'")
+        reject_comp("comp-dup-tuple",
+                    "SELECT tenant_code, order_uuid, payload FROM public.comp_src "
+                    "UNION ALL SELECT tenant_code, order_uuid, payload FROM public.comp_src LIMIT 4")
+
+        # Forced rollback under granted composite upsert leaves target untouched, then recovers cleanly.
+        self.sql("ALTER TABLE pipecraft.progress ADD CONSTRAINT no_comp CHECK (run_id <> 'comp-upsert')")
+        self.launch("comp-upsert", writer=writer, query=query, filter_col="tenant_code", filter_val="skip")
+        self.once(fail=True)
+        self.assertEqual(self.state("comp-upsert"), "committing",
+                         self.admin("show", "--run-id", "comp-upsert"))
+        self.assertEqual(comp_state(), "acme:old-a,other:untouched")
+        self.sql("ALTER TABLE pipecraft.progress DROP CONSTRAINT no_comp")
+        self.once()
+        self.assertEqual(self.state("comp-upsert"), "done")
+        self.assertEqual(comp_state(), "acme:v1-a,acme:v1-b,other:untouched")
+        original_xmin = self.sql("SELECT xmin::text FROM public.comp_dst WHERE order_uuid = '11111111-1111-4111-8111-111111111111'")
+
+        # Replay of completed receipt must not issue a second UPDATE (xmin stays identical).
+        self.assertEqual(self.sql("SELECT row_count,source_rows FROM pipecraft.receipts "
+                                  "JOIN pipecraft.progress USING (run_id,output_id) "
+                                  "WHERE run_id='comp-upsert'"), "2|3")
+        self.assertEqual(self.sql("SELECT xmin::text FROM public.comp_dst WHERE order_uuid = '11111111-1111-4111-8111-111111111111'"),
+                         original_xmin)
+
+        # Zero-downtime signing key rotation via `trust-keys` across CI, approver, and worker.
+        docker("exec", self.ci, "pipecraft-agent", "keygen", "--private", "/tmp/release2.key", "--public", "/tmp/release2.pub")
+        pub2 = docker("exec", self.ci, "base64", "/tmp/release2.pub")
+        old_pub = docker("exec", self.ci, "base64", "/state/trust/release.pub")
+        for node in (self.ci, self.approver, self.worker):
+            docker("exec", "-i", node, "sh", "-ec", 'umask 077; base64 -d > /tmp/release2.pub', data=pub2)
+            docker("exec", "-i", node, "sh", "-ec", 'umask 077; base64 -d > /tmp/release_old.pub', data=old_pub)
+            keys = json.loads(docker("exec", node, "pipecraft-agent", "trust-keys",
+                                     "--config", CONFIG, "--role", "release", "--action", "add",
+                                     "--public", "/tmp/release2.pub"))
+            self.assertEqual(keys["count"], 2)
+
+        # During overlap window both old and new signing keys succeed.
+        self.sql("UPDATE public.comp_src SET payload = 'v2-' || left(order_uuid::text, 1) WHERE tenant_code = 'acme'")
+        self.launch("comp-rot-old-ok", writer=writer, query=query, filter_col="tenant_code", filter_val="skip",
+                    key_path="/tmp/release.key")
+        self.once()
+        self.assertEqual(self.state("comp-rot-old-ok"), "done")
+        self.sql("UPDATE public.comp_src SET payload = 'v3-' || left(order_uuid::text, 1) WHERE tenant_code = 'acme'")
+        self.launch("comp-rot-new-ok", writer=writer, query=query, filter_col="tenant_code", filter_val="skip",
+                    key_path="/tmp/release2.key")
+        self.once()
+        self.assertEqual(self.state("comp-rot-new-ok"), "done")
+        self.assertEqual(comp_state(), "acme:v3-1,acme:v3-2,other:untouched")
+
+        # Remove old key from approver and worker; old-signed bundle fails, new-signed succeeds.
+        for node in (self.approver, self.worker):
+            keys = json.loads(docker("exec", node, "pipecraft-agent", "trust-keys",
+                                     "--config", CONFIG, "--role", "release", "--action", "remove",
+                                     "--public", "/tmp/release_old.pub"))
+            self.assertEqual(keys["count"], 1)
+        self.sql("UPDATE public.comp_src SET payload = 'v4-' || left(order_uuid::text, 1) WHERE tenant_code = 'acme'")
+        project_old = {
+            "version": 2, "name": "Old key rejected",
+            "steps": [
+                {"component": "dbInput", "values": ["reader", query, "10"], "key": "source"},
+                {"component": "filter", "values": ["tenant_code", "Does not equal", "skip"], "key": "keep"},
+                {"component": "dbOutput", "values": writer, "key": "out"},
+            ],
+            "links": [{"from": "source", "to": "keep"}, {"from": "keep", "to": "out"}],
+        }
+        write_file(self.ci, "/tmp/project_old.json", json.dumps(project_old))
+        old_digest = json.loads(docker("exec", self.ci, "pipecraft-agent", "pack", "--config", CONFIG,
+                                       "--project", "/tmp/project_old.json", "--key", "/tmp/release.key"))["digest"]
+        docker("exec", self.ci, "pipecraft-agent", "publish-private", "--config", CONFIG,
+               "--digest", old_digest, "--from", "/state/registry/" + old_digest, "--registry-url", REGISTRY)
+        docker("exec", self.approver, "pipecraft-agent", "approve", "--config", CONFIG,
+               "--digest", old_digest, "--key", "/tmp/approval.key", "--registry-url", REGISTRY, fail=True)
+        # Re-sign the exact same design with the new key and confirm it succeeds end-to-end.
+        self.launch("comp-rot-after-drop", writer=writer, query=query, filter_col="tenant_code", filter_val="skip",
+                    key_path="/tmp/release2.key")
+        self.once()
+        self.assertEqual(self.state("comp-rot-after-drop"), "done")
+        self.assertEqual(comp_state(), "acme:v4-1,acme:v4-2,other:untouched")
 
 
 if __name__ == "__main__":

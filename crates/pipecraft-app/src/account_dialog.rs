@@ -1,9 +1,9 @@
 use crate::cloud_sync::{
     apply_remote_config, collect_local_config, fetch_remote_config, load_account_settings,
     load_session_token, login_with_password, login_with_token, logout, open_console_url,
-    push_remote_config, save_account_settings, save_session_token, verify_session_detailed,
-    AccountSettings, ApplyReport, CloudSession, ConfigScope, RemoteConfigSnapshot,
-    SessionVerifyError, SyncSelection,
+    probe_named_accounts_only, push_remote_config, save_account_settings, save_session_token,
+    verify_session_detailed, AccountSettings, ApplyReport, CloudSession, ConfigScope,
+    RemoteConfigSnapshot, SessionVerifyError, SyncSelection, NAMED_ACCOUNTS_ONLY_MESSAGE,
 };
 use crate::theme::Palette;
 use eframe::egui::{self, RichText, Rounding, Stroke, Vec2};
@@ -42,6 +42,7 @@ enum AccountMsg {
         scope: ConfigScope,
         remote: RemoteConfigSnapshot,
     },
+    NamedAccountsRequired(String),
     Error(String),
 }
 
@@ -288,7 +289,26 @@ impl AccountDialogState {
             let _ = tx.send(AccountMsg::Progress("Connecting to Control Center…".into()));
             egui_ctx.request_repaint();
             let sess_res = if use_token {
-                login_with_token(&ws, &url, &ca, &compose, &token)
+                if probe_named_accounts_only(&ws, &url, &ca, &compose) {
+                    let _ = tx.send(AccountMsg::NamedAccountsRequired(
+                        NAMED_ACCOUNTS_ONLY_MESSAGE.into(),
+                    ));
+                    egui_ctx.request_repaint();
+                    return;
+                }
+                match login_with_token(&ws, &url, &ca, &compose, &token) {
+                    Ok(s) => Ok(s),
+                    Err(err) => {
+                        if probe_named_accounts_only(&ws, &url, &ca, &compose) {
+                            let _ = tx.send(AccountMsg::NamedAccountsRequired(
+                                NAMED_ACCOUNTS_ONLY_MESSAGE.into(),
+                            ));
+                            egui_ctx.request_repaint();
+                            return;
+                        }
+                        Err(err)
+                    }
+                }
             } else {
                 login_with_password(&ws, &url, &ca, &compose, &username, &password)
             };
@@ -627,6 +647,13 @@ impl AccountDialogState {
                     self.remote_snapshot = Some(remote);
                     self.last_status = Some(msg.clone());
                     evt.toast = Some((msg, false));
+                }
+                AccountMsg::NamedAccountsRequired(msg) => {
+                    keep = false;
+                    self.use_token_mode = false;
+                    self.operator_token.clear();
+                    self.last_error = Some(msg.clone());
+                    evt.toast = Some((msg, true));
                 }
                 AccountMsg::Error(err) => {
                     keep = false;
@@ -1782,6 +1809,29 @@ mod tests {
         }
         let sz = prev_rect.unwrap();
         assert!(sz.x < 1000.0 && sz.y < 680.0);
+        drop(ws);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_accounts_only_switches_out_of_token_mode_with_clear_message() {
+        let (dir, ws) = temp_ws("named-only");
+        let mut dlg = AccountDialogState::new(&ws);
+        dlg.use_token_mode = true;
+        dlg.operator_token = "tokentokentokentokentoken".into();
+        let (tx, rx) = mpsc::channel();
+        tx.send(AccountMsg::NamedAccountsRequired(
+            NAMED_ACCOUNTS_ONLY_MESSAGE.into(),
+        ))
+        .unwrap();
+        dlg.rx = Some(rx);
+
+        let evt = dlg.poll_events(&ws);
+        assert!(!dlg.use_token_mode);
+        assert!(dlg.operator_token.is_empty());
+        let err = dlg.last_error.expect("error message set");
+        assert!(err.contains("individual username and password"), "{err}");
+        assert!(evt.toast.is_some_and(|(_, is_err)| is_err));
         drop(ws);
         let _ = std::fs::remove_dir_all(&dir);
     }

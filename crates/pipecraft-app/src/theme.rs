@@ -1016,25 +1016,6 @@ pub fn paint_flow_badge(ui: &mut egui::Ui, pal: &Palette, role: &str) {
     p.rect_stroke(rect, Rounding::same(11.5), Stroke::new(1.0_f32, border));
 }
 
-pub fn paint_arrow(ui: &mut egui::Ui, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 48.0), Sense::hover());
-    let p = ui.painter();
-    let cy = rect.center().y;
-    let stroke = Stroke::new(1.8_f32, pal.subtle);
-    p.line_segment(
-        [Pos2::new(rect.left() + 3.0, cy), Pos2::new(rect.right() - 4.0, cy)],
-        stroke,
-    );
-    p.line_segment(
-        [Pos2::new(rect.right() - 9.0, cy - 5.0), Pos2::new(rect.right() - 4.0, cy)],
-        stroke,
-    );
-    p.line_segment(
-        [Pos2::new(rect.right() - 9.0, cy + 5.0), Pos2::new(rect.right() - 4.0, cy)],
-        stroke,
-    );
-}
-
 pub fn bezier_point(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
     let u = 1.0 - t;
     let tt = t * t;

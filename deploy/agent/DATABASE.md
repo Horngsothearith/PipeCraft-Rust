@@ -1,6 +1,6 @@
 # PostgreSQL database pool
 
-Use this opt-in path for bounded PostgreSQL jobs in the customer network. A signed design can append new rows or insert and update rows by one integer key. The scheduling ledger and the publication database serve different purposes. **Run the publication SQL only on the destination.** The scheduler never needs credentials for either the source or the destination.
+Use this opt-in path for bounded PostgreSQL jobs in the customer network. A signed design can append new rows or insert and update rows by 1–8 unique key columns. The scheduling ledger and the publication database serve different purposes. **Run the publication SQL only on the destination.** The scheduler never needs credentials for either the source or the destination.
 
 ## Prepare the destination
 
@@ -33,9 +33,9 @@ CREATE TABLE public.paid_orders (
 GRANT SELECT, INSERT, UPDATE (status, amount) ON public.paid_orders TO pc_writer;
 ```
 
-Use **Upsert by key** with **Unique key column** set to `order_id`. Match the column name exactly. Use a single non-null `smallint`, `integer` or `bigint` with an immediate primary key or unique constraint. Identity and generated keys, partial indexes, composite keys and deferred constraints are unsupported. The worker checks every input key and rejects missing, blank, out-of-range or duplicate values before requesting a permit, including duplicates across batches. A table-wide `UPDATE` grant would also permit key changes and fails preflight. Grant `UPDATE` on every non-key column.
+Use **Upsert by key** with **Unique key column(s)** set to `order_id` (or a comma-separated list of 1–8 distinct exact column names for a composite constraint, e.g., `tenant_id, order_id`). Match column names exactly. Every key column must be non-null and part of one exact validated immediate primary key or unique constraint with types in `smallint` (`int2`), `integer` (`int4`), `bigint` (`int8`), `uuid`, `text`, `varchar` (`varchar(N)`), `char` (`bpchar(N)`), or `date`. Identity and generated keys, partial indexes, expression indexes and deferred constraints are unsupported. The worker validates and canonicalizes every input key tuple (catching e.g. `03` vs `3`, UUID case/hyphen variants, `bpchar` trailing spaces, `varchar(N)`/`bpchar(N)` length limits, and invalid Gregorian dates) and rejects missing, blank, out-of-range or duplicate tuples before requesting a permit, including duplicates across batches. A table-wide `UPDATE` grant would also permit key changes and fails preflight. Grant `UPDATE` on every non-key column.
 
-The signed job format for this example uses `["publisher","public.paid_orders","Upsert by key","500","Show error","order_id"]` as its DB Output values. Existing append jobs keep five fields. Studio permits preview and private Git export. Direct desktop execution and bundled development publishing reject this action. Use the updated Studio and agents throughout the pool before scheduling a keyed job.
+The signed job format for this example uses `["publisher","public.paid_orders","Upsert by key","500","Show error","order_id"]` as its DB Output values. Single-key pending journals keep `upsert.key` / `upsert.key_type`; composite-key journals serialize `upsert.keys` / `upsert.key_types`. Existing append jobs keep five fields. Studio permits preview and private Git export. Direct desktop execution and bundled development publishing reject this action. Use the updated Studio and agents throughout the pool before scheduling a keyed job.
 
 A successful run inserts new keys and updates all non-key columns of existing keys. Omitted keys are preserved. The job pins the constraint and index identities while staging. An alteration between staging and publication can block a granted run until reconciled. Schedule one writer per overlapping key range. Distinct run IDs can overwrite each other in commit order and do not implement a source-version ordering rule.
 
@@ -80,7 +80,7 @@ pipecraft-agent bind-connection --config /var/lib/pipecraft-db/agent.json \
 pipecraft-agent serve --config /var/lib/pipecraft-db/agent.json
 ```
 
-The native supervisor stages database work in a monitored thread and opens separate reader and publisher connections. The CSV child process has no database access. Use an isolated service identity, host-level memory and CPU limits and restricted network egress for this pool. The service's local registry cache must be writable when installing newly fetched releases. Never give the worker write access to the upstream private registry.
+The native supervisor stages database work in an isolated `pipecraft-agent db-stage` child process with a filtered environment (OS/ODBC/TLS essentials plus only the `passwordEnv` variables declared by the job's database bindings) and without access to `trust/client.pem`, `trust/token`, or the control plane. The CSV child process has no database access. Use an isolated service identity, host-level memory and CPU limits and restricted network egress for this pool. The service's local registry cache must be writable when installing newly fetched releases. Never give the worker write access to the upstream private registry.
 
 ## Author and verify a job
 

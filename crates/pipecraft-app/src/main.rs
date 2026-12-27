@@ -4498,7 +4498,7 @@ impl PipeCraftApp {
                         }
                         new_values.resize_with(fi + 1, String::new);
                         ui.label(RichText::new(
-                            "Preview locally. Export to private Git to run on a PostgreSQL worker. Use Show error and a unique, non-null integer key."
+                            "Preview locally. Export to private Git to run on a PostgreSQL worker. Use Show error and 1–8 non-null unique key column(s) (comma-separated; int2/int4/int8, uuid, text, varchar, bpchar, or date)."
                         ).size(12.0).color(pal.muted));
                     }
                     ui.label(RichText::new(field.label).size(12.0).strong().color(pal.ink));

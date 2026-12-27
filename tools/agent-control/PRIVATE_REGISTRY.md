@@ -51,6 +51,12 @@ The registry enforces role, scope, digest and approval-window checks. CI verifie
 
 Set `PIPECRAFT_PRODUCTION=1` (configured by default in `compose.registry.yaml`). Production mode enforces mTLS-only identities, refuses `--dev-loopback` and `--token-file`, refuses to start if any enabled token principal exists or any stored release has bundled connections (`has_connections=1`), requires an already-initialized registry database, re-verifies principal status/role/scope/binding/fingerprint inside every data transaction, uses `PRAGMA synchronous=FULL` with no replacing-rename fallback, and drains active requests on `SIGTERM`.
 
+Additional operations:
+- **Revoke an approval:** `DELETE /releases/<digest>/approvals/<binding>` (authenticated `approver` in the matching scope) or CLI `private_registry.py --root ... revoke-approval --digest <hex> [--tenant --environment --pool --binding]`.
+- **Integrity scrub:** `private_registry.py --root ... verify` checks every release and approval file on disk against `registry.db` hashes, rejects symlinks/hardlinks, and flags orphaned files under `blobs/`.
+- **Healthcheck & metrics:** `compose.registry.yaml` runs `deploy/agent/docker/registry_health.py` (supporting `--prometheus`) to verify TCP `9444`, TLS expiry within 30 days, integrity, and production invariants.
+- **SIEM audit output:** set `PIPECRAFT_AUDIT_STDOUT=1` or `PIPECRAFT_AUDIT_LOG` for compact JSON lines containing safe operational fields only.
+
 ## Local development mode (loopback only)
 
 For isolated testing on `127.0.0.1`, pass `--dev-loopback` to `serve` and enroll identities with `--token-file`. HTTPS mode rejects bearer tokens and `Authorization` headers.

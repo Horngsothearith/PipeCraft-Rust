@@ -20,6 +20,7 @@
 !deploy/agent/docker/enterprise_private.py
 !deploy/agent/docker/enterprise_control.py
 !deploy/agent/docker/production_health.py
+!deploy/agent/docker/registry_health.py
 !tools/agent-control/ui/index.html
 !tools/agent-control/ui/styles.css
 !tools/agent-control/ui/app.js

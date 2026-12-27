@@ -66,7 +66,7 @@ The preflight runs under the invoking account. Qualify the actual service identi
 4. Run the offline preflight (`pipecraft-agent service-check --config /var/lib/pipecraft-agent/agent.json` on Linux or `pipecraft-agent.exe service-check --config C:\ProgramData\PipeCraftAgent\agent.json` on Windows) while the service is stopped. It validates provisioning, key separation, trust files, mTLS client construction, database profiles/CA (when `allow_db` is enabled) and the sandboxed runner without contacting any endpoint.
 5. Enable the service, dispatch a signed test release and verify its output and receipt. A running service alone does not prove enrollment, mutual TLS or runner isolation.
 
-To qualify an installed service across an operator-controlled restart or reboot (read-only checks of service account, process limits, config hash, pinned volume, invocation/boot boundary and immutable CSV receipt), run `deploy/agent/qualify-service.py`:
+To qualify an installed service across an operator-controlled restart or reboot (read-only checks of service account, process limits, hardening settings, config hash, pinned volume, invocation/boot boundary and immutable receipt), run `deploy/agent/qualify-service.py`:
 
 ```sh
 python3 deploy/agent/qualify-service.py capture --run-id orders-check --phase published --report before.json
@@ -74,7 +74,23 @@ python3 deploy/agent/qualify-service.py capture --run-id orders-check --phase pu
 python3 deploy/agent/qualify-service.py verify --after restart --report before.json
 ```
 
-Use `--after reboot` after a host reboot. On a build host with Docker, run `python -B tools/agent-control/e2e_linux_service.py` to exercise `systemd-analyze verify`, `install-linux.sh --check --allow-db`, `service-check`, interrupted-grant `SIGKILL` recovery and clean `SIGTERM` restarts in an isolated `--network none` container.
+Use `--after reboot` after a host reboot, `--digest <hex> --output-file <name.csv>` for custom CSV qualification jobs, or `--mode db --database-records /secure/destination.json` for database workers.
+
+For safe in-place upgrades with automatic rollback on `service-check` failure (stop the service first; state directories are never modified and the service is not auto-started):
+
+```sh
+sh deploy/agent/install-linux.sh --check --upgrade target/release
+sudo sh deploy/agent/install-linux.sh --upgrade target/release
+```
+
+```powershell
+.\deploy\agent\install-windows.ps1 -Binaries .\target\release -Upgrade -CheckOnly
+.\deploy\agent\install-windows.ps1 -Binaries .\target\release -Upgrade
+```
+
+For zero-downtime Ed25519 signing key rotation (1–4 concatenated raw 32-byte keys per role, strictly disjoint across roles), use `pipecraft-agent trust-keys --config <agent.json> --role release|approval --action list|add|remove [--public <key.pub>]` (add new key → sign/approve with new key → remove old key).
+
+On a build host with Docker, run `python -B tools/agent-control/e2e_linux_service.py` to exercise `systemd-analyze verify`, `install-linux.sh --check --allow-db`, `install-linux.sh --check --upgrade`, `service-check`, interrupted-grant `SIGKILL` recovery and clean `SIGTERM` restarts in an isolated `--network none` container.
 
 ```sh
 sudo systemctl enable --now pipecraft-agent.service

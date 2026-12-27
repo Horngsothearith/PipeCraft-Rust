@@ -1,15 +1,20 @@
 #requires -Version 5.1
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Install')]
 param(
-    [Parameter(Mandatory)][string] $Binaries,
-    [Parameter(Mandatory)][string] $Agent,
-    [Parameter(Mandatory)][string] $Endpoint,
-    [Parameter(Mandatory)][string] $Tenant,
-    [Parameter(Mandatory)][string] $Environment,
-    [Parameter(Mandatory)][string] $Pool,
-    [Parameter(Mandatory)][string] $Binding,
-    [string] $PrivateRegistryUrl,
-    [switch] $AllowDb,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 0)]
+    [Parameter(ParameterSetName = 'Upgrade', Mandatory, Position = 0)]
+    [string] $Binaries,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 1)][string] $Agent,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 2)][string] $Endpoint,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 3)][string] $Tenant,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 4)][string] $Environment,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 5)][string] $Pool,
+    [Parameter(ParameterSetName = 'Install', Mandatory, Position = 6)][string] $Binding,
+    [Parameter(ParameterSetName = 'Install')][string] $PrivateRegistryUrl,
+    [Parameter(ParameterSetName = 'Install')][switch] $AllowDb,
+    [Parameter(ParameterSetName = 'Upgrade', Mandatory)][switch] $Upgrade,
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Upgrade')]
     [switch] $CheckOnly
 )
 Set-StrictMode -Version Latest
@@ -18,11 +23,13 @@ $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess -or [Environment]::OSVersion.Version.Major -lt 10) {
     throw 'Run in 64-bit PowerShell on Windows 10 or later.'
 }
-if ([string]::IsNullOrWhiteSpace($PrivateRegistryUrl)) {
-    throw 'A separate -PrivateRegistryUrl is required for the native service.'
-}
-if ($AllowDb -and -not (Get-OdbcDriver -Platform '64-bit' | Where-Object Name -In @('PostgreSQL Unicode(x64)', 'PostgreSQL Unicode'))) {
-    throw 'Install the x64 PostgreSQL Unicode ODBC driver before enabling the database pool.'
+if (-not $Upgrade) {
+    if ([string]::IsNullOrWhiteSpace($PrivateRegistryUrl)) {
+        throw 'A separate -PrivateRegistryUrl is required for the native service.'
+    }
+    if ($AllowDb -and -not (Get-OdbcDriver -Platform '64-bit' | Where-Object Name -In @('PostgreSQL Unicode(x64)', 'PostgreSQL Unicode'))) {
+        throw 'Install the x64 PostgreSQL Unicode ODBC driver before enabling the database pool.'
+    }
 }
 $source = (Get-Item -LiteralPath $Binaries).FullName
 $names = @('pipecraft-agent.exe', 'pipecraft-runner.exe')
@@ -31,18 +38,23 @@ foreach ($file in $names) {
         throw "Missing $file in $source"
     }
 }
-$arguments = @('--agent', $Agent, '--endpoint', $Endpoint, '--tenant', $Tenant,
-    '--environment', $Environment, '--pool', $Pool, '--binding', $Binding)
-$arguments += @('--private-registry-url', $PrivateRegistryUrl)
-if ($AllowDb) { $arguments += '--allow-db' }
 $exe = Join-Path $source $names[0]
+$arguments = @()
+if (-not $Upgrade) {
+    $arguments = @('--agent', $Agent, '--endpoint', $Endpoint, '--tenant', $Tenant,
+        '--environment', $Environment, '--pool', $Pool, '--binding', $Binding)
+    $arguments += @('--private-registry-url', $PrivateRegistryUrl)
+    if ($AllowDb) { $arguments += '--allow-db' }
+}
 
 # Exercise the real sandbox in disposable state. No endpoint or service access.
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('pipecraft-' + [Guid]::NewGuid().ToString('N'))
 New-Item -Path $scratch -ItemType Directory | Out-Null
 try {
-    & $exe init --root (Join-Path $scratch 'settings') @arguments | Out-Null
-    if ($LASTEXITCODE) { throw 'Invalid agent configuration.' }
+    if (-not $Upgrade) {
+        & $exe init --root (Join-Path $scratch 'settings') @arguments | Out-Null
+        if ($LASTEXITCODE) { throw 'Invalid agent configuration.' }
+    }
     & $exe demo --root (Join-Path $scratch 'demo')
     if ($LASTEXITCODE) { throw 'Offline AppContainer demonstration failed.' }
 } finally {
@@ -54,7 +66,11 @@ try {
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 if ($CheckOnly) {
-    Write-Output 'Preflight passed. Configuration and offline sandbox verified.'
+    if ($Upgrade) {
+        Write-Output 'Upgrade preflight passed. Offline sandbox verified.'
+    } else {
+        Write-Output 'Preflight passed. Configuration and offline sandbox verified.'
+    }
     return
 }
 
@@ -67,6 +83,74 @@ $name = 'PipeCraftAgent'
 $account = "NT SERVICE\$name"
 $bin = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $name
 $state = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $name
+if ($Upgrade) {
+    $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if (-not $service) {
+        throw 'Existing PipeCraftAgent service not found.'
+    }
+    if ($service.Status -ne 'Stopped') {
+        throw "PipeCraftAgent service is $($service.Status). Stop it before upgrading."
+    }
+    $config = Join-Path $state 'agent.json'
+    if (-not (Test-Path -LiteralPath $bin -PathType Container)) {
+        throw "Missing existing binary directory at $bin."
+    }
+    if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
+        throw "Missing existing configuration at $config."
+    }
+    foreach ($file in $names) {
+        if (-not (Test-Path -LiteralPath (Join-Path $bin $file) -PathType Leaf)) {
+            throw "Missing existing $file in $bin."
+        }
+    }
+    foreach ($dir in @($state, $bin)) {
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dir))
+        if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
+            throw 'Service upgrade requires local, fixed NTFS volumes.'
+        }
+    }
+    if ($source.TrimEnd('\') -ieq $bin.TrimEnd('\')) {
+        throw "Binaries directory must be separate from $bin for an in-place upgrade."
+    }
+    $backup = Join-Path ([IO.Path]::GetTempPath()) ('pipecraft-backup-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -Path $backup -ItemType Directory | Out-Null
+    $modified = $false
+    try {
+        foreach ($file in $names) {
+            Copy-Item -LiteralPath (Join-Path $bin $file) -Destination (Join-Path $backup $file) -Force
+        }
+        $modified = $true
+        foreach ($file in $names) {
+            Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $bin $file) -Force
+        }
+        $installedExe = Join-Path $bin $names[0]
+        & $installedExe service-check --config $config
+        if ($LASTEXITCODE) { throw "Service verification failed (exit $LASTEXITCODE)." }
+        $modified = $false
+    } catch {
+        if ($modified) {
+            Write-Warning 'Upgrade failed; restoring previous binaries.'
+            foreach ($file in $names) {
+                $saved = Join-Path $backup $file
+                if (Test-Path -LiteralPath $saved -PathType Leaf) {
+                    Copy-Item -LiteralPath $saved -Destination (Join-Path $bin $file) -Force
+                }
+            }
+        }
+        throw
+    } finally {
+        if (Test-Path -LiteralPath $backup -PathType Container) {
+            $resolved = (Get-Item -LiteralPath $backup -Force).FullName
+            $expected = [IO.Path]::GetFullPath($backup)
+            if ($resolved -ne $expected -or (Split-Path -Leaf $resolved) -notmatch '^pipecraft-backup-[a-f0-9]{32}$') {
+                throw 'Unexpected backup directory. Skipping cleanup.'
+            }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        }
+    }
+    Write-Output 'Upgraded and stopped. Service configuration, trust and offline sandbox verified; start PipeCraftAgent when ready.'
+    return
+}
 if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath $bin) -or (Test-Path -LiteralPath $state)) {
     throw 'Existing PipeCraftAgent service, binaries or state. Refusing to overwrite.'

@@ -134,13 +134,15 @@ python control.py --db "@/control/ledger.dsn" ready
 
 PostgreSQL schema version 5 upgrades versions 1–4 transactionally, preserving identities, grants and history. Back up first and stop older controller and console processes. Older databases lack a production generation. To adopt an existing pilot, first qualify its credentials, certificates, storage and private worker records. Then follow the isolated restore procedure with `--previous-authority unbound`. SQLite has separate history and no automatic import. Never run identical schedules against two ledgers.
 
+Use [backup_restore.py](backup_restore.py) (`backup`, `verify`, `reconcile`) with the HA/TLS/WAL templates and operator runbook in [deploy/agent/postgres-ha/RUNBOOK.md](../../deploy/agent/postgres-ha/RUNBOOK.md). Before migrating off a legacy installation, run [audit_legacy.py](audit_legacy.py) to flag stored secrets/tokens/active schedules, rotate any exposed credentials, and gate cutover with [cutover_check.py](cutover_check.py) (including `--compare-csv` shadow comparisons). Set `PIPECRAFT_AUDIT_STDOUT=1` or `PIPECRAFT_AUDIT_LOG` for opt-in structured JSON SIEM audit events, pass `--health-port 9445` to `control.py serve` for active HAProxy HTTP `/ready` checks, and call `production_health.py api|console --prometheus` for Prometheus scrape output.
+
 ## Verification
 
 Install the driver, start Docker and run the disposable suite from this directory. It creates a fresh PostgreSQL 16 container with a random loopback port and a non-superuser account. The test database is in memory and the suite cleans up its container on exit. It does not read a deployment DSN.
 
 ```powershell
 $env:PIPECRAFT_TEST_POSTGRES = "1"
-python -B -m unittest -v test_postgres_ledger test_reconcile_inventory
+python -B -m unittest -v test_postgres_ledger test_reconcile_inventory test_audit_legacy test_cutover_check test_backup_restore
 ```
 
 On Linux use `PIPECRAFT_TEST_POSTGRES=1 python3 -B -m unittest -v test_postgres_ledger test_reconcile_inventory`. Install OpenSSL for the disposable test certificates. The suite covers concurrent claims, permit and cancellation races, retry placement, catalog validation, upgrade rollback, user roles, telemetry, logging and console API requests. The recovery drill takes real PostgreSQL dumps before and after a grant and restores each to a new database. It uses synthetic worker reports and checks that a backup missing a known grant cannot reopen.
