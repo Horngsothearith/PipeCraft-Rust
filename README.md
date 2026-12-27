@@ -1,7 +1,9 @@
 <div align="center">
 
 <p>
-  <img src="assets/pipecraft-logo.svg" alt="PipeCraft logo" width="88" height="88">
+  <a href="https://pipecraft.run/">
+    <img src="assets/pipecraft-logo.svg" alt="PipeCraft logo" width="88" height="88">
+  </a>
 </p>
 
 # PipeCraft
@@ -9,6 +11,10 @@
 **Zero-Trust Visual Data Integration Studio & Cryptographically Verified Batch Execution Platform**
 
 Standalone 64-bit Windows Rust desktop studio (`PipeCraft-Rust.exe`), OS-confined Windows & Linux batch agents, dual-signed private artifact supply chain, and PostgreSQL 16 HA control plane.
+
+<p>
+  <strong>Website:</strong> <a href="https://pipecraft.run/">https://pipecraft.run/</a>
+</p>
 
 ![Rust Edition 2021](https://img.shields.io/badge/Rust-Edition_2021-2563EB?style=flat-square&labelColor=0F172A)
 ![Platforms Windows x64 and Linux x86-64](https://img.shields.io/badge/Platforms-Windows_x64_%C2%B7_Linux_x86--64-1E293B?style=flat-square&labelColor=0F172A)
