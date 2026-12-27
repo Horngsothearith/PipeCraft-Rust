@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_STEPS: usize = 60;
+pub const UPSERT_BY_KEY: &str = "Upsert by key";
 
 #[derive(Clone, Debug)]
 pub struct FieldDef {
@@ -362,9 +363,10 @@ pub static COMPONENTS: &[ComponentDef] = &[
         fields: &[
             f_conn(),
             f_text("Table name", "results"),
-            f_choice("Action on table", &["Append rows", "Create table if missing", "Truncate and insert"]),
+            f_choice("Action on table", &["Append rows", "Create table if missing", "Truncate and insert", UPSERT_BY_KEY]),
             f_text("Batch size", "500"),
             f_choice("On schema change", &["Show error", "Override"]),
+            f_text("Unique key column (private PostgreSQL worker)", ""),
         ],
     },
 ];
@@ -418,6 +420,10 @@ impl Step {
             if i < values.len() {
                 values[i] = (*v).to_string();
             }
+        }
+        // Preserve the five-field desktop format for all existing actions.
+        if id == "dbOutput" && values[2] != UPSERT_BY_KEY {
+            values.truncate(5);
         }
         Self {
             id: id.to_string(),
@@ -688,13 +694,20 @@ impl Project {
                 "Start with one source and place any output last.",
             ));
         }
-        if step.values.len() != def.fields.len() {
+        let fields = if step.id == "dbOutput"
+            && step.values.get(2).map(String::as_str) != Some(UPSERT_BY_KEY)
+        {
+            &def.fields[..5]
+        } else {
+            def.fields
+        };
+        if step.values.len() != fields.len() {
             return Err(FlowError::invalid(format!(
                 "Unexpected settings for {}.",
                 def.name
             )));
         }
-        for (j, (value, field)) in step.values.iter().zip(def.fields.iter()).enumerate() {
+        for (j, (value, field)) in step.values.iter().zip(fields.iter()).enumerate() {
             let max_len = if field.kind == "table" { 1_000_000 } else { 512 };
             if value.contains('\0')
                 || (value.len() > max_len && value.chars().count() > max_len)

@@ -79,6 +79,7 @@
   };
 
   function hasPerm(perm) {
+    if (state.namedOnly && perm === "logging:manage") return false;
     const perms = state.user?.permissions;
     return Array.isArray(perms) && perms.includes(perm);
   }
@@ -411,7 +412,7 @@
   }
 
   function setLoginMode(mode, focusInput = false) {
-    state.loginMode = mode === "user" ? "user" : "token";
+    state.loginMode = state.namedOnly || mode === "user" ? "user" : "token";
     const isUser = state.loginMode === "user";
     $("auth-tab-token").classList.toggle("active", !isUser);
     $("auth-tab-token").setAttribute("aria-pressed", String(!isUser));
@@ -503,7 +504,7 @@
     setLoginMode("token", false);
     loginError(error);
     window.scrollTo(0, 0);
-    $("login-token").focus({ preventScroll: true });
+    $(state.namedOnly ? "login-username" : "login-token").focus({ preventScroll: true });
     document.title = "PipeCraft Control Center";
   }
 
@@ -2660,12 +2661,24 @@
       return;
     }
     const [agent, tenant, env, pool] = values;
-    const endpoint = "https://control.example.com:9443";
+    if (!state.overview?.private_registry) {
+      $("install-guidance").textContent =
+        "For the SQLite development stack, initialize local state and provision the worker trust files before polling.";
+      snippet.textContent =
+        `pipecraft-agent init --root worker --agent ${agent} --endpoint https://control.example.com:9443 ` +
+        `--tenant ${tenant} --environment ${env} --pool ${pool} --binding v1\n` +
+        `pipecraft-agent serve --config worker/agent.json`;
+      return;
+    }
+    $("install-guidance").textContent =
+      "Replace both HTTPS origins and verify binding v1. For a dedicated database pool, add --allow-db on Linux or -AllowDb on Windows.";
+    const endpoint = "https://control.example.com";
+    const registry = "https://registry.internal.example.com:9444";
     snippet.textContent =
       `# Linux x86-64\n` +
-      `sudo sh deploy/install-linux.sh ./bin ${agent} ${endpoint} ${tenant} ${env} ${pool} v1\n\n` +
+      `sudo sh deploy/install-linux.sh --private-registry-url ${registry} ./bin ${agent} ${endpoint} ${tenant} ${env} ${pool} v1\n\n` +
       `# Windows x64 (elevated PowerShell)\n` +
-      `.\\deploy\\install-windows.ps1 -Binaries .\\bin -Agent ${agent} -Endpoint ${endpoint} -Tenant ${tenant} -Environment ${env} -Pool ${pool} -Binding v1`;
+      `.\\deploy\\install-windows.ps1 -Binaries .\\bin -Agent ${agent} -Endpoint ${endpoint} -PrivateRegistryUrl ${registry} -Tenant ${tenant} -Environment ${env} -Pool ${pool} -Binding v1`;
   }
 
   function updatePolicyExplanation() {
@@ -3512,6 +3525,13 @@
     bindEvents();
     try {
       const session = await api("/api/auth/session");
+      state.namedOnly = session.named_accounts_only === true;
+      if (state.namedOnly) {
+        $("auth-tab-token").parentElement.classList.add("hidden");
+        $("login-subtitle").textContent = "Sign in with your individual account.";
+        document.querySelector(".auth-help p").textContent = "Contact your PipeCraft administrator for account access.";
+        setLoginMode("user");
+      }
       if (session.authenticated) setSignedIn(session);
       else setSignedOut();
     } catch (_) {

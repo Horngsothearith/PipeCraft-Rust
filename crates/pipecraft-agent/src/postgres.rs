@@ -15,12 +15,15 @@ use pipecraft_core::{
     db_schema::{compare_schema, DbColumnSpec, TargetColumns},
     engine::stage_database_project,
     error::CancelFlag,
-    project::{Project, Step},
+    project::{Project, Step, UPSERT_BY_KEY},
     table::Table,
     workspace::{check_name, read_limited, require_local, Workspace, MAX_CONNECTION_BYTES},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, Instant},
+};
 
 const PG: &str = "PostgreSQL";
 
@@ -36,6 +39,19 @@ pub struct Proof {
     snapshot_sha256: String,
     source_rows: u64,
     batch: usize,
+    // Existing append journals contain no upsert metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upsert: Option<Upsert>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Upsert {
+    key: String,
+    constraint: String,
+    constraint_oid: u32,
+    index_oid: u32,
+    key_type: String,
 }
 
 pub struct Staged {
@@ -44,7 +60,7 @@ pub struct Staged {
     pub proof: Option<Proof>,
 }
 
-fn binding(store: &Store, name: &str) -> Result<(DbProfile, String)> {
+pub(crate) fn binding(store: &Store, name: &str) -> Result<(DbProfile, String)> {
     verify_connections_exist(store, &[name.to_owned()])?;
     let path = store
         .root
@@ -71,7 +87,9 @@ fn binding(store: &Store, name: &str) -> Result<(DbProfile, String)> {
         profile.extra = "SSLMode=verify-full".into();
     } else {
         ensure!(
-            matches!(profile.host.as_str(), "127.0.0.1" | "::1") && profile.extra.is_empty(),
+            matches!(profile.host.as_str(), "127.0.0.1" | "::1")
+                && profile.extra.is_empty()
+                && std::env::var_os("PIPECRAFT_PRODUCTION").is_none_or(|v| v != "1"),
             "unencrypted database connections require a loopback address"
         );
     }
@@ -89,6 +107,7 @@ fn transaction<T>(
     cancel: &CancelFlag,
     work: impl FnOnce(&mut dyn DbConn) -> Result<T>,
 ) -> Result<T> {
+    let started = Instant::now();
     let mut conn =
         open_connection(profile, cancel).map_err(|_| anyhow::anyhow!("connection failed"))?;
     sql(conn.begin_transaction())?;
@@ -104,12 +123,32 @@ fn transaction<T>(
             &[],
             cancel,
         ))?;
+        sql(conn.execute(
+            &format!("SET LOCAL lock_timeout = '{}s'", timeout.min(10)),
+            &[],
+            cancel,
+        ))?;
+        sql(conn.execute(
+            &format!("SET LOCAL idle_in_transaction_session_timeout = '{}s'", timeout),
+            &[],
+            cancel,
+        ))?;
+        if !read_only {
+            sql(conn.execute("SET LOCAL synchronous_commit = on", &[], cancel))?;
+        }
         sql(conn.execute("SET LOCAL search_path TO pg_catalog, public", &[], cancel))?;
         let who = sql(conn.query(
             "SELECT current_user, current_database(), current_setting('transaction_read_only')
              FROM pg_catalog.pg_roles WHERE rolname = current_user AND NOT rolsuper
-             AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls",
-            &[],
+             AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls
+             AND session_user = current_user
+             AND NOT pg_has_role(current_user, 'pg_execute_server_program', 'MEMBER')
+             AND NOT pg_has_role(current_user, 'pg_read_server_files', 'MEMBER')
+             AND NOT pg_has_role(current_user, 'pg_write_server_files', 'MEMBER')
+             AND (CAST(? AS boolean) = false OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl
+             ))",
+            &[DbParam::Text(profile.use_tls.to_string())],
             2,
             cancel,
         ))?;
@@ -120,6 +159,10 @@ fn transaction<T>(
         );
         let value = work(conn.as_mut())?;
         cancel.check()?;
+        ensure!(
+            started.elapsed() < Duration::from_secs(timeout),
+            "database transaction timed out"
+        );
         Ok(value)
     })();
     if result.is_err() || read_only {
@@ -265,17 +308,61 @@ fn identity(conn: &mut dyn DbConn, target: &str, cancel: &CancelFlag) -> Result<
     // schema; no job can install or change it.
     // Keep the name bound to this relation until COMMIT even during a DDL race.
     sql(conn.execute(
-        &format!("LOCK TABLE {target} IN ACCESS SHARE MODE"),
+        &format!("LOCK TABLE {target}, pipecraft.installation, pipecraft.receipts, pipecraft.progress IN ACCESS SHARE MODE"),
         &[],
         cancel,
     ))?;
+    // A partial schema restore must never leave a seemingly usable table
+    // without its unique receipt or either half of the progress invariant.
+    let evidence_keys = sql(conn.query(
+        "WITH evidence AS (
+            SELECT r.oid, ARRAY[a.attnum,b.attnum] AS key_columns
+            FROM pg_catalog.pg_class r
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attname = 'run_id'
+            JOIN pg_catalog.pg_attribute b ON b.attrelid = r.oid AND b.attname = 'output_id'
+            WHERE r.oid IN ('pipecraft.receipts'::regclass, 'pipecraft.progress'::regclass)
+         )
+         SELECT count(*)::text FROM evidence e
+         WHERE EXISTS (
+             SELECT 1 FROM pg_catalog.pg_constraint p JOIN pg_catalog.pg_index i ON i.indexrelid = p.conindid
+             WHERE p.conrelid = e.oid AND p.contype = 'p' AND p.conkey = e.key_columns
+             AND p.convalidated AND NOT p.condeferrable AND i.indisvalid AND i.indisready
+         ) AND EXISTS (
+             SELECT 1 FROM pg_catalog.pg_constraint f JOIN evidence other ON other.oid = f.confrelid
+             WHERE f.conrelid = e.oid AND f.contype = 'f' AND f.convalidated
+             AND other.oid <> e.oid AND f.conkey = e.key_columns AND f.confkey = other.key_columns
+             AND (e.oid <> 'pipecraft.receipts'::regclass OR f.condeferred)
+         )",
+        &[],
+        1,
+        cancel,
+    ))?;
+    ensure!(evidence_keys.rows == [["2"]], "invalid publication evidence keys");
     let result = sql(conn.query(
         "SELECT i.installation_id::text, c.oid::text
          FROM pipecraft.installation AS i CROSS JOIN pg_catalog.pg_class AS c
          WHERE c.oid = pg_catalog.to_regclass(?) AND c.relkind = 'r' AND c.relpersistence = 'p'
-         AND has_table_privilege(c.oid, 'INSERT')
-         AND has_table_privilege('pipecraft.receipts', 'INSERT')
-         AND has_table_privilege('pipecraft.progress', 'INSERT')",
+         AND NOT pg_is_in_recovery() AND current_setting('fsync') = 'on'
+         AND NOT has_database_privilege(current_database(), 'CREATE')
+         AND NOT has_schema_privilege('pipecraft', 'CREATE')
+         AND NOT has_schema_privilege(c.relnamespace, 'CREATE')
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
+                         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                         AND (a.attgenerated <> '' OR a.attidentity <> ''))
+         AND NOT has_any_column_privilege('pipecraft.installation', 'INSERT, UPDATE')
+         AND NOT has_table_privilege('pipecraft.installation', 'DELETE, TRUNCATE, TRIGGER')
+         AND NOT has_any_column_privilege('pipecraft.receipts', 'UPDATE')
+         AND NOT has_any_column_privilege('pipecraft.progress', 'UPDATE')
+         AND (SELECT count(*) FROM pg_catalog.pg_class AS t
+              WHERE t.oid IN (c.oid, 'pipecraft.receipts'::regclass, 'pipecraft.progress'::regclass)
+              AND t.relkind = 'r' AND t.relpersistence = 'p'
+              AND NOT t.relrowsecurity AND NOT t.relhasrules
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger
+                              WHERE tgrelid = t.oid AND NOT tgisinternal AND tgenabled <> 'D')
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits
+                              WHERE inhrelid = t.oid OR inhparent = t.oid)
+              AND has_table_privilege(t.oid, 'SELECT') AND has_table_privilege(t.oid, 'INSERT')
+              AND NOT has_table_privilege(t.oid, 'DELETE, TRUNCATE, TRIGGER')) = 3",
         &[DbParam::Text(target.into())],
         2,
         cancel,
@@ -287,10 +374,75 @@ fn identity(conn: &mut dyn DbConn, target: &str, cancel: &CancelFlag) -> Result<
     Ok((result.rows[0][0].clone(), result.rows[0][1].parse()?))
 }
 
+// Limit keys to exact integer types so the worker can reject equivalent input
+// values (e.g. 003 and 3) across all batches before asking for a permit.
+fn check_key_values(data: &Table, key: &str, key_type: &str) -> Result<()> {
+    let index = data
+        .headers()
+        .iter()
+        .position(|name| name == key)
+        .context("missing upsert key")?;
+    ensure!(data.col_count() > 1, "missing upsert values");
+    let mut seen = HashSet::with_capacity(data.row_count());
+    for row in 0..data.row_count() {
+        let value = data.cell(row, index).parse::<i64>().context("invalid upsert key")?;
+        let valid = match key_type {
+            "int2" => i16::try_from(value).is_ok(),
+            "int4" => i32::try_from(value).is_ok(),
+            "int8" => true,
+            _ => false,
+        };
+        ensure!(valid && seen.insert(value), "invalid or duplicate upsert key");
+    }
+    Ok(())
+}
+
+fn upsert_policy(
+    conn: &mut dyn DbConn,
+    target: &str,
+    key: &str,
+    data: &Table,
+    cancel: &CancelFlag,
+) -> Result<Upsert> {
+    policy::check_key(key).map_err(anyhow::Error::msg)?;
+    let rows = sql(conn.query(
+        "SELECT u.conname::text, u.oid::text, u.conindid::text, t.typname::text
+         FROM pg_catalog.pg_constraint u
+         JOIN pg_catalog.pg_index i ON i.indexrelid = u.conindid
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = u.conrelid AND u.conkey = ARRAY[a.attnum]
+         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+         WHERE u.conrelid = pg_catalog.to_regclass(?) AND a.attname = ?
+         AND u.contype IN ('p', 'u') AND u.convalidated AND NOT u.condeferrable
+         AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+         AND i.indpred IS NULL AND i.indexprs IS NULL
+         AND a.attnotnull AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity = ''
+         AND t.oid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
+         AND NOT has_column_privilege(u.conrelid, a.attnum, 'UPDATE')
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute col
+                         WHERE col.attrelid = u.conrelid AND col.attnum > 0 AND NOT col.attisdropped
+                         AND col.attnum <> a.attnum AND NOT has_column_privilege(u.conrelid, col.attnum, 'UPDATE'))
+         ORDER BY u.contype, u.oid LIMIT 1",
+        &[DbParam::Text(target.to_owned()), DbParam::Text(key.to_owned())],
+        1,
+        cancel,
+    ))?.rows;
+    let info = rows.first().context("invalid upsert key constraint or privileges")?;
+    ensure!(info.len() == 4, "invalid key metadata");
+    check_key_values(data, key, &info[3])?;
+    Ok(Upsert {
+        key: key.into(),
+        constraint: info[0].clone(),
+        constraint_oid: info[1].parse()?,
+        index_oid: info[2].parse()?,
+        key_type: info[3].clone(),
+    })
+}
+
 fn validate_schema(
     conn: &mut dyn DbConn,
     target: &str,
     data: &Table,
+    upsert: Option<&Upsert>,
     cancel: &CancelFlag,
 ) -> Result<(String, Vec<bool>)> {
     let desc = sql(conn.query(
@@ -299,7 +451,18 @@ fn validate_schema(
         0,
         cancel,
     ))?;
-    let schema = sha(&serde_json::to_vec(&(&desc.columns, &desc.specs))?);
+    // Resolve quoted names exactly and reject hidden target defaults before
+    // publication. ODBC schema comparison alone may fold case.
+    ensure!(
+        desc.columns.len() == data.col_count()
+            && data.headers().iter().all(|name| name.len() <= 63 && desc.columns.contains(name)),
+        "target columns differ from approved output"
+    );
+    // Keep the original fingerprint for outstanding append grants.
+    let schema = match upsert {
+        None => sha(&serde_json::to_vec(&(&desc.columns, &desc.specs))?),
+        Some(op) => sha(&serde_json::to_vec(&(&desc.columns, &desc.specs, op))?),
+    };
     let mut cols = TargetColumns::new(PG);
     for (name, ty) in desc.columns.into_iter().zip(desc.specs) {
         cols.insert(&name, ty)
@@ -409,15 +572,25 @@ pub fn stage(
         let (name, target) = destination(output)?;
         let (profile, profile_sha256) = profiles.remove("dbOutput").context("missing publisher")?;
         ensure!(profile.name == name, "unapproved output");
-        let (installation, relation, schema_sha256) =
+        let (installation, relation, schema_sha256, upsert) =
             transaction(&profile, store.cfg.timeout_seconds, true, cancel, |conn| {
                 let (installation, relation) = identity(conn, &target, cancel)?;
-                let (schema, _) = validate_schema(conn, &target, &table, cancel)?;
+                let upsert = if step.values[2] == UPSERT_BY_KEY {
+                    ensure!(
+                        store.cfg.uses_private_registry() && store.cfg.endpoint.is_some(),
+                        "upsert requires a private worker with a control endpoint"
+                    );
+                    Some(upsert_policy(conn, &target, &step.values[5], &table, cancel)?)
+                } else {
+                    ensure!(step.values[2] == "Append rows", "unsupported database action");
+                    None
+                };
+                let (schema, _) = validate_schema(conn, &target, &table, upsert.as_ref(), cancel)?;
                 ensure!(
                     evidence(conn, job, output, cancel)?.is_none(),
                     "run already has remote evidence"
                 );
-                Ok((installation, relation, schema))
+                Ok((installation, relation, schema, upsert))
             })?;
         let mut source_rows = 0;
         for (idx, step) in project.steps.iter().enumerate() {
@@ -433,6 +606,7 @@ pub fn stage(
             snapshot_sha256,
             source_rows,
             batch: step.values[3].parse()?,
+            upsert,
         };
         Ok(Staged {
             counts: Counts {
@@ -493,9 +667,31 @@ fn insert_rows(
     target: &str,
     table: &Table,
     proof: &Proof,
+    deadline: Instant,
     cancel: &CancelFlag,
 ) -> Result<()> {
-    let (schema, blank_is_null) = validate_schema(conn, target, table, cancel)?;
+    let conflict = if let Some(op) = &proof.upsert {
+        let current = upsert_policy(conn, target, &op.key, table, cancel)?;
+        ensure!(&current == op, "upsert key constraint changed");
+        let assignments: Vec<_> = table
+            .headers()
+            .iter()
+            .filter(|h| *h != &op.key)
+            .map(|h| {
+                let name = quote_single(PG, h);
+                format!("{name} = EXCLUDED.{name}")
+            })
+            .collect();
+        format!(
+            " ON CONFLICT ON CONSTRAINT {} DO UPDATE SET {}",
+            quote_single(PG, &op.constraint),
+            assignments.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let (schema, blank_is_null) =
+        validate_schema(conn, target, table, proof.upsert.as_ref(), cancel)?;
     ensure!(proof.schema_sha256 == schema, "database schema changed");
     let columns: Vec<_> = table
         .headers()
@@ -508,6 +704,7 @@ fn insert_rows(
     );
     let mut row = 0;
     while row < table.row_count() {
+        ensure!(Instant::now() < deadline, "database publication timed out");
         let mut statement = prefix.clone();
         let first = row;
         while row < table.row_count() && row - first < proof.batch.min(1000) {
@@ -530,6 +727,7 @@ fn insert_rows(
         }
         // SQLRowCount is driver-dependent. RETURNING also detects suppressed
         // rows, for example a trigger that returned NULL.
+        statement.push_str(&conflict);
         statement.push_str(" RETURNING 1) SELECT count(*)::text FROM pc_written");
         let inserted = sql(conn.query(&statement, &[], 2, cancel))?;
         ensure!(
@@ -565,8 +763,12 @@ impl Publication<'_> {
     pub fn reconcile(&self, store: &Store, seal: Option<&std::path::Path>) -> Result<()> {
         let cancel = CancelFlag::new();
         let proof = self.proof;
+        let deadline = Instant::now() + Duration::from_secs(store.cfg.timeout_seconds);
         ensure!(
-            store.cfg.allow_db && (1..=10_000).contains(&proof.batch),
+            store.cfg.allow_db
+                && (1..=10_000).contains(&proof.batch)
+                && (proof.upsert.is_none()
+                    || (store.cfg.uses_private_registry() && store.cfg.endpoint.is_some())),
             "unsupported publication"
         );
         let (name, target) = destination(self.output)?;
@@ -613,7 +815,7 @@ impl Publication<'_> {
                     ],
                     &cancel,
                 ))?;
-                insert_rows(conn, &target, &table, proof, &cancel)?;
+                insert_rows(conn, &target, &table, proof, deadline, &cancel)?;
                 sql(conn.execute(
                     "INSERT INTO pipecraft.progress (run_id, output_id, snapshot_sha256, source_rows)
                      VALUES (?, ?, ?, CAST(? AS bigint))",
@@ -657,6 +859,24 @@ mod tests {
         assert!(unseal(b"[]\nname\nvalue\n").is_err());
         table.push_row(&["nul\0value"])?;
         assert!(seal(&table).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_requires_a_distinct_integer_key_for_every_input_row() -> Result<()> {
+        let mut rows = Table::new(&["id", "value"])?;
+        rows.push_row(&["03", "a"])?;
+        rows.push_row(&["-5", "b"])?;
+        assert!(check_key_values(&rows, "id", "int2").is_ok());
+        assert!(check_key_values(&rows, "ID", "int4").is_err());
+        rows.push_row(&["65536", "c"])?;
+        assert!(check_key_values(&rows, "id", "int2").is_err());
+        assert!(check_key_values(&rows, "id", "int4").is_ok());
+        rows.push_row(&["3", "d"])?;
+        assert!(check_key_values(&rows, "id", "int8").is_err());
+        let mut blanks = Table::new(&["id", "value"])?;
+        blanks.push_row(&["", "a"])?;
+        assert!(check_key_values(&blanks, "id", "int8").is_err());
         Ok(())
     }
 

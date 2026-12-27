@@ -2,21 +2,29 @@
 Description=PipeCraft enterprise batch agent
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=/var/lib/pipecraft-agent/trust/ca.pem
-ConditionPathExists=/var/lib/pipecraft-agent/trust/client.pem
-ConditionPathExists=/var/lib/pipecraft-agent/trust/release.pub
-ConditionPathExists=/var/lib/pipecraft-agent/trust/approval.pub
+StartLimitIntervalSec=300
+StartLimitBurst=5
+AssertFileNotEmpty=/var/lib/pipecraft-agent/agent.json
+AssertFileNotEmpty=/var/lib/pipecraft-agent/volume.id
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/ca.pem
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/client.pem
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/release.pub
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/approval.pub
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=pipecraft-agent
 Group=pipecraft-agent
+Environment=PIPECRAFT_PRODUCTION=1
+Environment=RAYON_NUM_THREADS=2
 WorkingDirectory=/var/lib/pipecraft-agent
-ExecStart=/opt/pipecraft-agent/pipecraft-agent serve --config /var/lib/pipecraft-agent/agent.json
+ExecStart=/opt/pipecraft-agent/pipecraft-agent service --config /var/lib/pipecraft-agent/agent.json
 Restart=on-failure
 RestartSec=10s
 KillMode=mixed
-TimeoutStopSec=30s
+TimeoutStartSec=30s
+TimeoutStopSec=90s
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -33,12 +41,24 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RemoveIPC=yes
 LockPersonality=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 LimitCORE=0
+LimitNOFILE=1024
 TasksMax=128
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=0
+CPUQuota=200%
+OOMPolicy=kill
 
 [Install]
 WantedBy=multi-user.target

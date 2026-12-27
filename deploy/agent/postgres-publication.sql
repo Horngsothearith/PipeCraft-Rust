@@ -1,6 +1,8 @@
 -- Run once as the owner of the PRIVATE DESTINATION database (PostgreSQL 14+).
 -- This schema is separate from the scheduler ledger. Do not give the worker
--- ownership, UPDATE, DELETE, DDL, or permission to change the installation ID.
+-- ownership, UPDATE on this schema, DELETE, DDL, or permission to change the
+-- installation ID. Keyed publication requires column-specific UPDATE on the
+-- separate target table only. See DATABASE.md.
 -- A collision with an existing schema deliberately aborts the installation.
 BEGIN;
 

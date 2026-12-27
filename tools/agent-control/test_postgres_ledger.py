@@ -17,10 +17,12 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import control
 import control_center
 import postgres_ledger
+from test_control import OPENSSL
 
 
 SCOPE = ("demo", "qa", "default")
@@ -47,6 +49,7 @@ class PostgresLedgerTests(unittest.TestCase):
                            "-p", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data",
                            "postgres:16-alpine", env=dict(os.environ, POSTGRES_PASSWORD=password))
         cls.addClassCleanup(docker, "rm", "-f", container)
+        cls.container = container
         port = int(docker("port", container, "5432/tcp").split(":")[-1])
         cls.admin = dict(host="127.0.0.1", port=port, user="postgres", password=password,
                          dbname="postgres", connect_timeout=2, sslmode="disable")
@@ -68,7 +71,7 @@ class PostgresLedgerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.file = Path(temp.name) / "ledger secret.dsn"
         self.target = "@" + str(self.file)
-        name = "test_" + secrets.token_hex(6)
+        name = self.database = "test_" + secrets.token_hex(6)
         with self.psycopg.connect(**self.admin, autocommit=True) as conn:
             conn.execute(sql.SQL("CREATE DATABASE {} OWNER ledger_test").format(sql.Identifier(name)))
         self.dsn = self.psycopg.conninfo.make_conninfo(
@@ -96,6 +99,174 @@ class PostgresLedgerTests(unittest.TestCase):
 
     def post(self, agent, path, body=None):
         return self.restart().request(agent, "cert", agent.encode(), "POST", path, body or {})
+
+    def tls_config(self):
+        root = self.file.parent
+        (root / "req.cnf").write_text("[req]\ndistinguished_name=dn\n[dn]\n")
+        subprocess.run([OPENSSL, "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-config", "req.cnf", "-subj", "/CN=127.0.0.1", "-days", "1",
+                        "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "server.key",
+                        "-out", "server.crt"], cwd=root, check=True, capture_output=True, timeout=30)
+        for name in ("server.key", "server.crt"):
+            subprocess.run(["docker", "exec", "-i", "-u", "postgres", self.container,
+                            "sh", "-ec", 'umask 077; cat > "$1"', "write", "/tmp/" + name],
+                           input=(root / name).read_bytes(), check=True, timeout=10)
+        with self.psycopg.connect(**self.admin, autocommit=True) as conn:
+            conn.execute("ALTER SYSTEM SET ssl_cert_file = '/tmp/server.crt'")
+            conn.execute("ALTER SYSTEM SET ssl_key_file = '/tmp/server.key'")
+            conn.execute("ALTER SYSTEM SET ssl = on")
+            conn.execute("SELECT pg_reload_conf()")
+        config = self.psycopg.conninfo.make_conninfo(
+            self.dsn, sslmode="verify-full", sslrootcert=(root / "server.crt").as_posix())
+        for _ in range(40):
+            try:
+                with self.psycopg.connect(config):
+                    self.file.write_text(config, encoding="utf-8")
+                    return config
+            except self.psycopg.OperationalError:
+                time.sleep(0.1)
+        self.fail("PostgreSQL test TLS listener unavailable")
+
+    def command(self, *args, target=None):
+        return control.execute(control.parser().parse_args(["--db", target or self.target, *args]))
+
+    def copy_ledger(self, name):
+        from psycopg import sql
+        backup = subprocess.run(
+            ["docker", "exec", self.container, "pg_dump", "-U", "postgres", "-Fc", self.database],
+            check=True, capture_output=True, timeout=30).stdout
+        with self.psycopg.connect(**self.admin, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE DATABASE {} OWNER ledger_test").format(sql.Identifier(name)))
+        subprocess.run(["docker", "exec", "-i", self.container, "pg_restore", "-U", "ledger_test",
+                        "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error",
+                        "-d", name], input=backup, check=True, timeout=30, capture_output=True)
+        return self.psycopg.conninfo.make_conninfo(self.file.read_text(encoding="utf-8"), dbname=name)
+
+    def test_production_requires_tls_writable_primary_and_explicit_bootstrap(self):
+        with patch.dict(os.environ, PIPECRAFT_PRODUCTION="1", PIPECRAFT_AUTHORITY_ID=secrets.token_hex(16)):
+            with self.assertRaisesRegex(control.Error, "^postgres_required$"):
+                control.Ledger("local.db")
+            with self.assertRaisesRegex(control.Error, "^verified_postgres_tls_required$"):
+                self.command("init-ledger")
+            config = self.tls_config()
+            for patch_cfg, message in (
+                (dict(sslmode="require"), "verified_postgres_tls_required"),
+                (dict(host="/tmp"), "verified_postgres_tls_required"),
+                (dict(host="bad.invalid", hostaddr="127.0.0.1"), "postgres_unavailable"),
+                (dict(user="postgres", password=self.admin["password"]), "restricted_role_required"),
+                (dict(options="-c default_transaction_read_only=on"), "postgres_unavailable"),
+            ):
+                self.file.write_text(self.psycopg.conninfo.make_conninfo(config, **patch_cfg), encoding="utf-8")
+                with self.assertRaisesRegex(control.Error, "^" + message + "$"):
+                    self.command("init-ledger")
+            self.file.write_text(config, encoding="utf-8")
+            with self.assertRaisesRegex(control.Error, "^init_ledger_required$"):
+                self.ledger.allow_ci(SCOPE, CI, "csv-v1")
+            self.assertTrue(self.command("init-ledger")["production"])
+            self.assertTrue(self.command("init-ledger")["ready"])
+            with patch.dict(os.environ, PIPECRAFT_AUTHORITY_ID=""):
+                with self.assertRaisesRegex(control.Error, "^invalid_authority_config$"):
+                    self.command("ready")
+            with patch.dict(os.environ, PIPECRAFT_AUTHORITY_ID=secrets.token_hex(16)):
+                for command in ("ready", "authority-status", "hold-dispatch", "init-ledger"):
+                    with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+                        self.command(command)
+            with self.assertRaisesRegex(control.Error, "^mtls_required$"):
+                self.command("serve", "--dev-loopback")
+            self.assertTrue(self.command("ready")["ready"])
+            # The first named host is unavailable. libpq must find the live
+            # primary rather than sending the caller back to a fallback DB.
+            self.file.write_text(self.psycopg.conninfo.make_conninfo(
+                config, host="127.0.0.1,127.0.0.1", port=f"1,{self.admin['port']}"), encoding="utf-8")
+            self.assertTrue(self.command("ready")["ready"])
+            self.file.write_text(config, encoding="utf-8")
+            self.command("hold-dispatch")
+            self.assertFalse(self.command("authority-status")["ready"])
+            with self.assertRaisesRegex(control.Error, "^dispatch_held$"):
+                self.command("ready")
+            with self.assertRaisesRegex(control.Error, "^dispatch_held$"):
+                self.restart().tick()
+            self.assertTrue(self.command("resume-dispatch", "--reconciled")["ready"])
+            with self.assertRaisesRegex(control.Error, "^invalid_password$"):
+                control.validate_password("a" * 13)
+            self.assertEqual(control.validate_password("a" * 14), "a" * 14)
+            with patch("hashlib.pbkdf2_hmac", side_effect=AssertionError("overlong input hashed")):
+                self.assertFalse(control.verify_password("a" * 129, "pbkdf2_sha256$10000$" + "1"*16 + "$" + "1"*64))
+        with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+            self.command("ready")
+
+    def test_production_fence_restore_drill_before_and_after_grant(self):
+        old, new = secrets.token_hex(16), secrets.token_hex(16)
+        config = self.tls_config()
+        with patch.dict(os.environ, PIPECRAFT_PRODUCTION="1", PIPECRAFT_AUTHORITY_ID=old):
+            self.command("init-ledger")
+            self.provision()
+            self.console.enqueue_run(dict(run_id="orders", digest=DIGEST))
+            claim = self.post("node1", "/runs/claim")
+            before = self.copy_ledger("before_" + secrets.token_hex(5))
+            self.post("node1", "/runs/orders/permit", {"attempt": claim["attempt"]})
+            after = self.copy_ledger("after_" + secrets.token_hex(5))
+            self.command("hold-dispatch")
+            status = self.command("authority-status")
+            self.assertEqual(status["volumes"], [
+                {"agent": "node1", "volume": "1" * 32}, {"agent": "node2", "volume": "2" * 32}])
+            self.assertEqual(self.command("show", "--run-id", "orders")["state"], "committing")
+            self.assertEqual(len(self.command("agents")), 2)
+            with self.assertRaisesRegex(control.Error, "^dispatch_held$"):
+                self.post("node1", "/runs/orders/finish", {"attempt": 1, "state": "done"})
+            self.assertEqual(self.command("authority-status")["active"][0]["state"], "committing")
+
+        first, second = [self.file.parent / f"worker-{i}.json" for i in (1, 2)]
+        record = dict(run_id="orders", digest=DIGEST, binding="v1", runtime="csv-v1", attempt=1, phase="published")
+
+        def report(records):
+            first.write_text(json.dumps(dict(agent="node1", volume="1"*32, authority_id=new, records=records)))
+            second.write_text(json.dumps(dict(agent="node2", volume="2"*32, authority_id=new, records=[])))
+
+        resume = ["resume-dispatch", "--reconciled", "--inventory", str(first), "--inventory", str(second)]
+        with patch.dict(os.environ, PIPECRAFT_PRODUCTION="1", PIPECRAFT_AUTHORITY_ID=new):
+            for snapshot in (before, after):
+                self.file.write_text(snapshot, encoding="utf-8")
+                with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+                    self.command("init-ledger")
+                with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+                    self.command("fence-restore", "--previous-authority", "unbound")
+                self.command("fence-restore", "--previous-authority", old)
+                self.assertEqual(self.command("authority-status")["volumes"], status["volumes"])
+                self.assertEqual(self.command("list")[0]["run_id"], "orders")
+                with patch.dict(os.environ, PIPECRAFT_AUTHORITY_ID=old):
+                    with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+                        self.restart().tick()
+                with self.assertRaisesRegex(control.Error, "^dispatch_held$"):
+                    self.console.overview()
+                with self.assertRaisesRegex(control.Error, "^dispatch_held$"):
+                    self.post("node1", "/runs/orders/permit", {"attempt": 1})
+                with self.assertRaisesRegex(control.Error, "^incomplete_volume_inventory$"):
+                    self.command("resume-dispatch", "--reconciled")
+                report([record])
+                first.write_text(first.read_text().replace(new, old))
+                with self.assertRaisesRegex(control.Error, "^stale_inventory$"):
+                    self.command(*resume)
+                report([dict(record, attempt=2)])
+                with self.assertRaisesRegex(control.Error, "^conflicting_inventory$"):
+                    self.command(*resume)
+                if snapshot == before:
+                    report([record])
+                    with self.assertRaisesRegex(control.Error, "^grant_missing_from_backup$"):
+                        self.command(*resume)
+                    self.assertTrue(self.command("authority-status")["restore_pending"])
+                else:
+                    report([])
+                    with self.assertRaisesRegex(control.Error, "^missing_publication_evidence$"):
+                        self.command(*resume)
+                    report([record])
+                    self.assertTrue(self.command(*resume)["ready"])
+                    self.post("node1", "/runs/orders/finish", {"attempt": 1, "state": "done"})
+                    self.assertIsNone(self.post("node2", "/runs/claim"))
+                    self.assertEqual(self.command("show", "--run-id", "orders")["state"], "done")
+            self.file.write_text(config, encoding="utf-8")
+            with self.assertRaisesRegex(control.Error, "^authority_mismatch$"):
+                self.command("ready")
 
     def test_initialization_rollback_clock_and_version(self):
         with self.assertRaisesRegex(control.Error, "missing_database"):

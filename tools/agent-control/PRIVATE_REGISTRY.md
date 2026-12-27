@@ -47,6 +47,10 @@ pipecraft-agent serve --config worker/agent.json
 
 The registry enforces role, scope, digest and approval-window checks. CI verifies both signatures before registering metadata. Workers verify both again before execution. A fresh attempt needs registry access even if the digest was previously cached.
 
+## Production mode
+
+Set `PIPECRAFT_PRODUCTION=1` (configured by default in `compose.registry.yaml`). Production mode enforces mTLS-only identities, refuses `--dev-loopback` and `--token-file`, refuses to start if any enabled token principal exists or any stored release has bundled connections (`has_connections=1`), requires an already-initialized registry database, re-verifies principal status/role/scope/binding/fingerprint inside every data transaction, uses `PRAGMA synchronous=FULL` with no replacing-rename fallback, and drains active requests on `SIGTERM`.
+
 ## Local development mode (loopback only)
 
 For isolated testing on `127.0.0.1`, pass `--dev-loopback` to `serve` and enroll identities with `--token-file`. HTTPS mode rejects bearer tokens and `Authorization` headers.

@@ -3,6 +3,13 @@
 /.env.*
 /provision/
 /tls/
+/production/
+*.dsn
+*.pem
+*.key
+*.token
+*.pfx
+*.p12
 
 # Rust build outputs and local binaries
 /target/

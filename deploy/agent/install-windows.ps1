@@ -18,6 +18,12 @@ $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess -or [Environment]::OSVersion.Version.Major -lt 10) {
     throw 'Run in 64-bit PowerShell on Windows 10 or later.'
 }
+if ([string]::IsNullOrWhiteSpace($PrivateRegistryUrl)) {
+    throw 'A separate -PrivateRegistryUrl is required for the native service.'
+}
+if ($AllowDb -and -not (Get-OdbcDriver -Platform '64-bit' | Where-Object Name -In @('PostgreSQL Unicode(x64)', 'PostgreSQL Unicode'))) {
+    throw 'Install the x64 PostgreSQL Unicode ODBC driver before enabling the database pool.'
+}
 $source = (Get-Item -LiteralPath $Binaries).FullName
 $names = @('pipecraft-agent.exe', 'pipecraft-runner.exe')
 foreach ($file in $names) {
@@ -27,7 +33,7 @@ foreach ($file in $names) {
 }
 $arguments = @('--agent', $Agent, '--endpoint', $Endpoint, '--tenant', $Tenant,
     '--environment', $Environment, '--pool', $Pool, '--binding', $Binding)
-if ($PrivateRegistryUrl) { $arguments += @('--private-registry-url', $PrivateRegistryUrl) }
+$arguments += @('--private-registry-url', $PrivateRegistryUrl)
 if ($AllowDb) { $arguments += '--allow-db' }
 $exe = Join-Path $source $names[0]
 
@@ -91,6 +97,10 @@ $creation = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Argume
     StartName = $account
 }
 if ($creation.ReturnValue -ne 0) { throw "Service registration failed with code $($creation.ReturnValue)." }
+& sc.exe privs $name SeChangeNotifyPrivilege | Out-Null
+if ($LASTEXITCODE) { throw "Failed to restrict service privileges (exit $LASTEXITCODE)." }
+# Keep these scoped to the new service, never the machine environment.
+New-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -PropertyType MultiString -Value @('PIPECRAFT_PRODUCTION=1', 'RAYON_NUM_THREADS=2') | Out-Null
 & sc.exe failure $name reset= 86400 actions= restart/10000/restart/30000/restart/60000 | Out-Null
 if ($LASTEXITCODE) { throw "Failed to configure service recovery actions (exit $LASTEXITCODE)." }
 & sc.exe failureflag $name 1 | Out-Null
@@ -120,7 +130,7 @@ if ($LASTEXITCODE) { throw 'Failed to initialize state. The service remains stop
 $lock = Join-Path $state '.agent.lock'
 New-Item -Path $lock -ItemType File | Out-Null
 $acl = Get-Acl -LiteralPath $lock
-Add-PipeCraftAccess $acl $identity 'Modify' 'None'
+Add-PipeCraftAccess $acl $identity 'Read, Write' 'None'
 Set-Acl -LiteralPath $lock -AclObject $acl
 # The private registry service only grants reads. This is the local verified cache.
 foreach ($leaf in @('work', 'journal', 'sealed', 'output', 'snapshots', 'registry')) {

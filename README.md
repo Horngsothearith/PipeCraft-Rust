@@ -2,6 +2,10 @@
 
 Native Rust port of **PipeCraft Studio** — single standalone 64-bit Windows executable (`PipeCraft-Rust.exe`), zero .NET runtime, zero WebView2, flat UTF-8 arena tables, multi-core `rayon` expression evaluation, and full feature parity with PipeCraft Studio.
 
+## Run the production control plane
+
+Use [compose.production.yaml](compose.production.yaml) with an externally managed PostgreSQL primary/replica (verified TLS), separate [private registry](tools/agent-control/PRIVATE_REGISTRY.md) (`compose.registry.yaml`), and [native worker services](deploy/agent/README.md). It runs two stateless API replicas behind HAProxy TCP mTLS pass-through on port 443 and a named-user-only Control Center console (`PIPECRAFT_PRODUCTION=1`). Follow the [PostgreSQL control plane](tools/agent-control/POSTGRES.md), [database pool](deploy/agent/DATABASE.md), and [system map review](SYSTEM-MAP-REVIEW.md) guides before cutover.
+
 ## Run the self-managed enterprise pilot
 
 The [system map review](SYSTEM-MAP-REVIEW.md) maps the attached architecture to this workspace and lists the remaining rollout checks. Use this separate Compose project for the PostgreSQL ledger, reference-only catalog, private registry, independent signing and approval identities, and an outbound mTLS worker.
@@ -57,4 +61,12 @@ cargo test --locked -p pipecraft-agent -p pipecraft-core
 cargo run --release -p pipecraft-core --example bench
 ```
 
-Run `python -B tools/agent-control/e2e_compose.py --enterprise` to verify a scheduled export, restart and revocation in a disposable project. Omit `--enterprise` for the development stack. To rebuild the portable Docker ZIP beside the other agent releases, run `python -B deploy/agent/docker/package.py` with the release notices present in the sibling `PipeCraft-Agent-Release` directory.
+Run the qualification suites in disposable environments:
+
+- `python -B tools/agent-control/e2e_production.py` — HAProxy + 2 APIs, synchronous TLS PostgreSQL 16 replication, registry outage recovery and standby promotion with an outstanding permit.
+- `python -B tools/agent-control/e2e_linux_service.py` — `systemd-analyze verify`, `install-linux.sh --check --allow-db`, `service-check`, interrupted-grant recovery and clean restarts under `pipecraft-agent`.
+- `python -B tools/agent-control/e2e_postgres_publication.py` — PostgreSQL append and keyed upsert permissions, drift, rollback and replay.
+- `python -B tools/agent-control/e2e_native_postgres.py` — native PostgreSQL Unicode ODBC driver with verified TLS and keyed rollback recovery.
+- `python -B tools/agent-control/e2e_compose.py --enterprise` — self-managed pilot scheduled export, restart and revocation (omit `--enterprise` for the SQLite development stack).
+
+To rebuild the portable Docker ZIP beside the other agent releases, run `python -B deploy/agent/docker/package.py` with `THIRD-PARTY-NOTICES.txt` in the sibling `PipeCraft-Agent-Release` directory (or pass `--output-dir` and `--notices`).

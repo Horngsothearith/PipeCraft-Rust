@@ -120,6 +120,24 @@ fn validates_production_database_policy_even_if_local_development_accepts_it() {
             .db_bindings,
         ["reader", "writer"]
     );
+    source["steps"][1]["values"] =
+        json!(["writer", "target", "Upsert by key", "100", "Show error", "order_id"]);
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let design = Design::prepare(&bytes, "db").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(design.json()).unwrap();
+    assert_eq!(parsed["steps"][1]["values"], source["steps"][1]["values"]);
+    let root = TestDir::new();
+    let ws = Workspace::open(&root.0.join("studio")).unwrap();
+    let project = pipecraft_core::project::Project::deserialize(&bytes).unwrap();
+    let result = pipecraft_core::engine::run_project(&ws, &project, true, &CancelFlag::new());
+    assert_eq!(result.failed_index, 1);
+    assert!(result.error.unwrap().contains("private PostgreSQL worker"));
+    assert!(result.db_writes.is_empty());
+    for bundle in [false, true] {
+        assert!(Design::for_local_development(&bytes, "db", bundle).is_err());
+    }
+    source["steps"][1]["values"][5] = json!("id, other");
+    assert!(Design::prepare(&serde_json::to_vec(&source).unwrap(), "db").is_err());
 }
 
 #[test]

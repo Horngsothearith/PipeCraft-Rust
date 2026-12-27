@@ -115,6 +115,17 @@ where
         if data.steps.is_empty() {
             return Err(FlowError::invalid("Add a source first."));
         }
+        // Reject the entire desktop run before evaluating any other branch
+        // with side effects. The private agent uses stage_database_project.
+        if export {
+            if let Some(index) = data.steps.iter().position(|step| {
+                step.id == "dbOutput"
+                    && step.values.get(2).map(String::as_str) == Some(crate::project::UPSERT_BY_KEY)
+            }) {
+                result.failed_index = index as isize;
+                return Err(FlowError::invalid(database::PRIVATE_UPSERT_ONLY));
+            }
+        }
         if data.version == 2 {
             run_graph(workspace, &data, export, cancel, &mut result, &mut on_event, None)
         } else {

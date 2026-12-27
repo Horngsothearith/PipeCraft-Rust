@@ -167,8 +167,12 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
-    /// Windows Service Control Manager entry point.
-    #[cfg(windows)]
+    /// Validate a stopped native service's private trust and run its offline sandbox probe.
+    ServiceCheck {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Native Windows SCM or Linux systemd entry point.
     Service {
         #[arg(long)]
         config: PathBuf,
@@ -215,7 +219,7 @@ fn demo(root: PathBuf) -> Result<()> {
 
 fn serve(config: PathBuf, service: bool, once: bool) -> Result<()> {
     host::serve(service, move |stop| {
-        supervisor::serve(&config, once, &stop).map_err(std::io::Error::other)
+        supervisor::serve(&config, once, &stop, service).map_err(std::io::Error::other)
     })?;
     Ok(())
 }
@@ -418,7 +422,14 @@ fn command() -> Result<()> {
             supervisor::local(&store, run_id, digest, &AtomicBool::new(false))?;
         }
         Command::Serve { config, once } => serve(config, false, once)?,
-        #[cfg(windows)]
+        Command::ServiceCheck { config } => {
+            #[cfg(windows)]
+            let _job = host::limit_service()?;
+            let state = Store::open(&config)?;
+            let _lock = state.lock()?;
+            host::check_service(&state)?;
+            println!("Service configuration, trust and offline sandbox verified.");
+        }
         Command::Service { config } => serve(config, true, false)?,
     };
     Ok(())

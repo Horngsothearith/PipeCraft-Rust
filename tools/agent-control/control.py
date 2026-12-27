@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import sqlite3
 import ssl
 import sys
@@ -462,7 +463,8 @@ MIGRATE_V11_TO_V12 = (
 
 
 def validate_password(password):
-    check(isinstance(password, str) and 8 <= len(password) <= 128 and "\0" not in password,
+    minimum = 14 if os.environ.get("PIPECRAFT_PRODUCTION") == "1" else 8
+    check(isinstance(password, str) and minimum <= len(password) <= 128 and "\0" not in password,
           "invalid_password")
     return password
 
@@ -475,7 +477,7 @@ def hash_password(password):
 
 
 def verify_password(password, encoded):
-    if not isinstance(password, str) or not isinstance(encoded, str) or "\0" in password:
+    if not isinstance(password, str) or not isinstance(encoded, str) or "\0" in password or len(password) > 128:
         return False
     parts = encoded.split("$")
     if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
@@ -1167,6 +1169,59 @@ def tick(db, now, max_attempts):
         event(db, now, "expired_" + state, run=run, error_code="lease_expired", message=error_message)
 
 
+def _read_inventory(path):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(64 * 1024 * 1024 + 1)
+        check(len(raw) <= 64 * 1024 * 1024, "inventory_too_large")
+        obj = json.loads(raw, object_pairs_hook=unique_object, parse_float=reject_number,
+                         parse_constant=reject_number)
+    except (OSError, ValueError, RecursionError, Error):
+        raise Error(400, "invalid_inventory") from None
+    check(type(obj) is dict and set(obj) == {"agent", "volume", "authority_id", "records"}
+          and matches(ID, obj["agent"]) and matches(VOLUME, obj["volume"])
+          and matches(VOLUME, obj["authority_id"]) and type(obj["records"]) is list,
+          "invalid_inventory")
+    for item in obj["records"]:
+        check(type(item) is dict and set(item) == {"run_id", "attempt", "binding", "digest", "runtime", "phase"}
+              and matches(ID, item["run_id"]) and matches(ID, item["binding"])
+              and matches(DIGEST, item["digest"]) and item["runtime"] in RUNTIMES
+              and type(item["attempt"]) is int and 1 <= item["attempt"] <= 100
+              and item["phase"] in ("prepared", "granted", "published"), "invalid_inventory")
+    return obj
+
+
+def _check_inventories(db, authority_id, inventories):
+    # The ledger may have been restored to BEFORE a grant. Verify both
+    # directions. A row absent from the backup must not erase local evidence.
+    expected = {(r["agent"], r["volume"]) for r in db.execute(
+        "SELECT agent, volume FROM agents WHERE volume IS NOT NULL")}
+    reported = {(obj["agent"], obj["volume"]) for obj in inventories}
+    check(reported == expected and len(reported) == len(inventories),
+          "incomplete_volume_inventory", 409)
+    evidence = {}
+    for obj in inventories:
+        check(obj["authority_id"] == authority_id, "stale_inventory", 409)
+        for item in obj["records"]:
+            check(item["run_id"] not in evidence, "conflicting_inventory", 409)
+            evidence[item["run_id"]] = obj["agent"], obj["volume"], item
+    for run in db.execute("""SELECT run_id,owner,volume,state,attempt,binding,digest,runtime
+                             FROM runs WHERE owner IS NOT NULL"""):
+        found = evidence.pop(run["run_id"], None)
+        if found is None:
+            check(run["state"] not in ("done", "committing"), "missing_publication_evidence", 409)
+            continue
+        agent, volume, item = found
+        check((agent, volume) == (run["owner"], run["volume"])
+              and all(item[k] == run[k] for k in ("attempt", "binding", "digest", "runtime")),
+              "conflicting_inventory", 409)
+        if run["state"] == "done":
+            check(item["phase"] == "published", "missing_publication_evidence", 409)
+        elif run["state"] != "committing":
+            check(item["phase"] == "prepared", "grant_missing_from_backup", 409)
+    check(not evidence, "run_missing_from_backup", 409)
+
+
 class Ledger:
     """Each transition runs in a short, durable transaction under one writer lock."""
 
@@ -1175,6 +1230,9 @@ class Ledger:
         check(target and target != "@" and not target.startswith(("postgresql://", "postgres://")),
               "expected_database_file")
         self.private_mode = target.startswith("@")
+        check(self.private_mode or (os.environ.get("PIPECRAFT_PRODUCTION", "0") == "0"
+                                    and "PIPECRAFT_AUTHORITY_ID" not in os.environ),
+              "postgres_required")
         self.dsn_file = Path(target[1:]) if self.private_mode else None
         self.path = None if self.private_mode else Path(target)
         self.lease = number(lease, 15, 3600)
@@ -1183,13 +1241,14 @@ class Ledger:
         self.log_sink = log_store.LogSinkManager(self)
 
     @contextmanager
-    def transaction(self, *, create=False):
+    def transaction(self, *, create=False, operation=None, previous=None):
         if self.private_mode:
             import postgres_ledger
             log_store.begin_tx_buffer()
             flush_entries = []
             try:
-                with postgres_ledger.transaction(self.dsn_file, SCHEMA, PRIVATE_SCHEMA, create=create) as (db, now):
+                with postgres_ledger.transaction(self.dsn_file, SCHEMA, PRIVATE_SCHEMA, create=create,
+                                                 operation=operation, previous=previous) as (db, now):
                     ts = now if self.clock is None else self.clock()
                     if create:
                         seed_default_roles(db, ts)
@@ -1377,10 +1436,45 @@ class Ledger:
     def admin(self, args):
         cmd = args.command
         with log_store.actor_context(actor="cli", actor_role="admin", source="cli", override=False):
+            if cmd in ("init-ledger", "ready", "authority-status", "hold-dispatch", "resume-dispatch", "fence-restore"):
+                return self._authority_command(args)
             return self._admin_inner(args, cmd)
 
+    def _authority_command(self, args):
+        check(self.private_mode, "postgres_required")
+        cmd = args.command
+        previous = getattr(args, "previous_authority", None)
+        inventories = [_read_inventory(path) for path in getattr(args, "inventory", [])]
+        with self.transaction(create=cmd == "init-ledger", operation=cmd, previous=previous) as (db, now):
+            row = db.authority
+            if cmd == "fence-restore":
+                # Revocations made after a backup might have been lost.
+                db.execute("DELETE FROM user_tokens")
+                event(db, now, "restore_fenced", level="warn")
+            elif cmd == "hold-dispatch" and not row["held"]:
+                db.execute("UPDATE ledger_authority SET held=TRUE")
+                row["held"] = True
+                event(db, now, "dispatch_held", level="warn")
+            elif cmd == "resume-dispatch":
+                check(args.reconciled and row["held"], "dispatch_not_held", 409)
+                if row["restore_pending"] or inventories:
+                    _check_inventories(db, row["authority_id"], inventories)
+                db.execute("UPDATE ledger_authority SET held=FALSE,restore_pending=FALSE")
+                row.update(held=False, restore_pending=False)
+                event(db, now, "dispatch_resumed", details={"verified_volumes": len(inventories)})
+            result = {"ready": not row["held"], "production": row["authority_id"] is not None,
+                      "restore_pending": row["restore_pending"]}
+            if cmd == "authority-status":
+                result["volumes"] = db.execute(
+                    "SELECT agent,volume FROM agents WHERE volume IS NOT NULL ORDER BY agent").fetchall()
+                result["active"] = db.execute(
+                    """SELECT run_id,owner,volume,attempt,state FROM runs
+                       WHERE state IN ('running','committing') ORDER BY run_id""").fetchall()
+            return result
+
     def _admin_inner(self, args, cmd):
-        with self.transaction() as (db, now):
+        operation = "inspect" if cmd in ("list", "show", "agents", "events", "schedules", "releases") else None
+        with self.transaction(operation=operation) as (db, now):
             if cmd in ("revoke-ci", "revoke-release"):
                 check(self.private_mode, "postgres_required")
                 scope = tuple(identifier(getattr(args, k)) for k in SCOPE)
@@ -2043,6 +2137,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name == "posix"
 
     def __init__(self, address, ledger, tls=None):
+        check(not ledger.private_mode or tls is not None, "mtls_required")
         check(tls is not None or address[0] == "127.0.0.1", "loopback_required")
         self.ledger = ledger
         self.tls = tls
@@ -2114,6 +2209,14 @@ def parser():
         for key, default in zip(SCOPE, ("demo", "qa", "default")):
             cmd.add_argument("--" + key, default=default)
 
+    for name in ("init-ledger", "ready", "authority-status", "hold-dispatch"):
+        command(name)
+    command("fence-restore").add_argument("--previous-authority", required=True)
+    resume = command("resume-dispatch")
+    resume.add_argument("--reconciled", action="store_true", required=True,
+                        help="confirm that storage, journals, users and credentials have been reconciled")
+    resume.add_argument("--inventory", action="append", default=[], type=Path,
+                        help="worker evidence JSON, repeat for every pinned volume after restore")
     allow = command("allow")
     allow.add_argument("--agent", required=True)
     allow.add_argument("--volume", help="optional 32 lowercase hex volume ID to pre-pin")
@@ -2212,6 +2315,25 @@ def parser():
     return cli
 
 
+def serve_http(server):
+    """Drain accepted requests before exit when a container or service stops."""
+    if threading.current_thread() is not threading.main_thread():
+        return server.serve_forever()
+    server.daemon_threads = False
+    old_handler = signal.getsignal(signal.SIGTERM)
+
+    def stop(_signum, _frame):
+        # shutdown() must run on a thread other than the serving thread.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        server.serve_forever()
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+
+
 def execute(args):
     if args.command == "serve":
         ledger = Ledger(args.db, args.lease_seconds, args.max_attempts)
@@ -2222,7 +2344,7 @@ def execute(args):
         with Server(address, ledger, tls) as server:
             scheme = "https" if tls else "http"
             print(f"listening on {scheme}://{args.host}:{args.port}", file=sys.stderr, flush=True)
-            server.serve_forever()
+            serve_http(server)
     elif args.command in ("allow", "allow-ci"):
         scope = tuple(getattr(args, key) for key in SCOPE)
         if args.client_cert:

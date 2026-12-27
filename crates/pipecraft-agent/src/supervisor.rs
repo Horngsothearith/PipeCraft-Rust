@@ -382,6 +382,9 @@ fn execute(store: &Store, job: &Claim, api: Option<&Control>, stop: &AtomicBool)
     }
     let release = match ensure_release(store, job, api) {
         Ok(r) => r,
+        // Leave a pre-permit transport failure to bounded lease recovery on
+        // this volume. Authorization and signature errors remain terminal.
+        Err(e) if e.is::<crate::control::RegistryUnavailable>() => return Err(e),
         Err(e) => {
             if let Some(api) = api.filter(|_| !stopped(stop)) {
                 let msg = format!("{e:#}");
@@ -467,13 +470,17 @@ fn wait(stop: &AtomicBool, seconds: u64) {
     }
 }
 
-pub fn serve(path: &Path, once: bool, stop: &AtomicBool) -> Result<()> {
+pub fn serve(path: &Path, once: bool, stop: &AtomicBool, service: bool) -> Result<()> {
     let store = Store::open(path)?;
     ensure!(
         store.cfg.endpoint.is_some(),
         "serve requires a control endpoint"
     );
     let _lock = store.lock()?;
+    if service {
+        host::check_service(&store)?;
+        host::service_ready()?;
+    }
     let mut backoff = 1;
     while !stopped(stop) {
         let start = Instant::now();

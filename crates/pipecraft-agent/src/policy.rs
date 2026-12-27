@@ -4,7 +4,7 @@ use pipecraft_core::{
     context,
     database::validate_table_name,
     graph::ExecutionGraph,
-    project::Project,
+    project::{Project, UPSERT_BY_KEY},
     table::MAX_ROWS,
     workspace::{check_input_name, check_name, MAX_PROJECT_BYTES},
 };
@@ -166,6 +166,13 @@ pub fn check_target(table: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn check_key(key: &str) -> Result<(), String> {
+    if key != key.trim() || key.len() > 63 || key.contains('.') || validate_table_name(key).is_err() {
+        return Err("Provide one exact PostgreSQL key column name.".into());
+    }
+    Ok(())
+}
+
 fn csv_name(file: &str) -> Result<(), String> {
     check_input_name(file, &[".csv"]).map_err(|_| BAD_FILE)?;
     // No hidden names or Windows short-name aliases in portable bindings.
@@ -233,12 +240,18 @@ pub(crate) fn prepare_with_mode(project_bytes: &[u8], strict_db: bool) -> Result
                 let table = &step.values[1];
                 push_unique_binding(&mut db_bindings, conn)?;
                 check_target(table)?;
+                if step.values[2] == UPSERT_BY_KEY {
+                    if !strict_db {
+                        return Err("Upsert by key requires private worker bindings.".into());
+                    }
+                    check_key(&step.values[5])?;
+                }
                 if strict_db
-                    && (step.values[2] != "Append rows"
+                    && (!matches!(step.values[2].as_str(), "Append rows" | UPSERT_BY_KEY)
                         || step.values[4] != "Show error"
                         || !matches!(step.values[3].parse::<usize>(), Ok(1..=10_000)))
                 {
-                    return Err("Use Append rows, Show error and a batch size of 1–10,000.".into());
+                    return Err("Use Append rows or Upsert by key, Show error and a batch size of 1–10,000.".into());
                 }
                 db_outputs.push((index, format!("db:{conn}/{table}")));
             }

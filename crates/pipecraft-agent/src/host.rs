@@ -15,6 +15,16 @@ mod platform;
 #[path = "host/windows.rs"]
 mod platform;
 
+#[path = "host/preflight.rs"]
+mod preflight;
+#[cfg(windows)]
+pub(crate) use platform::limit_service;
+pub use preflight::check_service;
+
+pub fn service_ready() -> io::Result<()> {
+    platform::service_ready()
+}
+
 #[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
 compile_error!("The agent requires x86-64 Windows or Linux");
 

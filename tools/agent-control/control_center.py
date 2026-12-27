@@ -185,9 +185,30 @@ class SessionStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._sessions = {}
+        self._login_windows = {}
+
+    @property
+    def named_only(self):
+        return self._admin_hash is None
+
+    def admit_login(self, source):
+        if not self.named_only:
+            return
+        # Bound work before a password check or a ledger transaction. Use the
+        # actual peer, never a caller-supplied forwarding header.
+        now = self._clock()
+        with self._lock:
+            for key in list(self._login_windows):
+                if self._login_windows[key][0] <= now:
+                    del self._login_windows[key]
+            control.check(source in self._login_windows or len(self._login_windows) < 2048,
+                          "login_rate_limited", 429)
+            until, count = self._login_windows.get(source, (now + 60, 0))
+            control.check(count < 20, "login_rate_limited", 429)
+            self._login_windows[source] = until, count + 1
 
     def verify_admin_token(self, token):
-        if not isinstance(token, str) or not control.matches(control.TOKEN, token):
+        if self.named_only or not isinstance(token, str) or not control.matches(control.TOKEN, token):
             return False
         digest = hashlib.sha256(token.encode("ascii")).hexdigest()
         return hmac.compare_digest(self._admin_hash, digest)
@@ -201,7 +222,9 @@ class SessionStore:
             if len(self._sessions) >= 64:
                 oldest = min(self._sessions, key=lambda k: self._sessions[k][1])
                 self._sessions.pop(oldest, None)
-            self._sessions[sid] = (csrf, now + SESSION_TTL_SECONDS, principal_key)
+            maximum = now + SESSION_TTL_SECONDS
+            expires = now + 1800 if self.named_only else maximum
+            self._sessions[sid] = (csrf, expires, principal_key, maximum)
         return sid, csrf
 
     def get_session(self, sid):
@@ -212,11 +235,12 @@ class SessionStore:
             entry = self._sessions.get(sid)
             if not entry:
                 return None
-            csrf, expires, principal_key = entry
+            csrf, expires, principal_key, maximum = entry
             if expires <= now:
                 self._sessions.pop(sid, None)
                 return None
-            self._sessions[sid] = (csrf, now + SESSION_TTL_SECONDS, principal_key)
+            expires = min(now + 1800, maximum) if self.named_only else now + SESSION_TTL_SECONDS
+            self._sessions[sid] = (csrf, expires, principal_key, maximum)
             return csrf, principal_key
 
     def get(self, sid):
@@ -926,8 +950,17 @@ class ControlCenterService:
                    WHERE u.username=?""",
                 (uname,),
             ).fetchone()
-            if not row or not row["enabled"] or not control.verify_password(password, row["password_hash"]):
-                raise control.Error(401, "invalid_credentials")
+        # Keep password verification outside the shared scheduler writer lock.
+        if not row or not row["enabled"] or not control.verify_password(password, row["password_hash"]):
+            raise control.Error(401, "invalid_credentials")
+        with self.ledger.transaction() as (db, now):
+            row = db.execute(
+                """SELECT u.*, r.name AS role_name, r.permissions_json AS role_perms
+                   FROM users u JOIN roles r ON r.role_id=u.role_id
+                   WHERE u.username=? AND u.enabled=1 AND u.password_hash=?""",
+                (uname, row["password_hash"]),
+            ).fetchone()
+            control.check(row, "invalid_credentials", 401)
             db.execute("UPDATE users SET last_login=? WHERE username=?", (int(now), uname))
             raw_token = None
             expires_at = None
@@ -1572,6 +1605,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _security_headers(self, *, is_api=True):
         self.send_header("Connection", "close")
+        if self.server.tls is not None and self.server.sessions.named_only:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -1647,6 +1682,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             pass
 
     def reply_json(self, status, obj, *, extra_headers=()):
+        if self.server.sessions.named_only and self.path == "/api/auth/session":
+            obj = {**obj, "named_accounts_only": True}
         if hasattr(self, "_audit_ctx") and self._audit_ctx is not None:
             self._audit_ctx["status"] = status
             self._flush_audit_log()
@@ -1754,7 +1791,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 raise control.Error(401, "unauthorized")
             if require_csrf:
                 sent = self.headers.get("X-PipeCraft-CSRF", "")
-                control.check(hmac.compare_digest(csrf, sent), "csrf_required", 403)
+                control.check(sent.isascii() and hmac.compare_digest(csrf, sent), "csrf_required", 403)
         if permission is not None and permission not in principal["permissions"]:
             if hasattr(self, "_audit_ctx") and self._audit_ctx is not None:
                 self._audit_ctx["actor"] = principal["username"]
@@ -1807,6 +1844,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/login" and self.command == "POST":
             body = self._read_json()
+            self.server.sessions.admit_login(self.client_address[0])
             wants_token = bool(body.get("client") == "studio" or body.get("issue_token"))
             audit = getattr(self, "_audit_ctx", None)
             if "username" in body or "password" in body:
@@ -1889,6 +1927,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 extra_headers=[self._session_cookie_header("", clear=True)],
             )
 
+        if self.server.sessions.named_only and self.command == "POST" and path.startswith("/api/logging/"):
+            # A production console has no authority to redirect audit records
+            # to arbitrary network destinations or purge them through HTTP.
+            remaining = self._body_length()
+            while remaining:
+                chunk = self.rfile.read(min(remaining, 16384))
+                control.check(chunk, "invalid_request")
+                remaining -= len(chunk)
+            self._require_auth(require_csrf=True)
+            raise control.Error(403, "audit_policy_managed_externally")
         if svc.ledger.private_mode and (path == "/api/artifacts" or path.startswith("/api/artifacts/")):
             # Discard a bounded body without parsing or persisting it. Closing
             # TLS with unread records can hide the refusal behind a TCP reset.
@@ -2342,6 +2390,11 @@ def main():
         os.umask(0o077)
     args = parser().parse_args()
     try:
+        production = os.environ.get("PIPECRAFT_PRODUCTION") == "1"
+        if production:
+            control.check(args.command == "serve" and args.db.startswith("@")
+                          and args.cert and args.key and not args.admin_token_file
+                          and not args.allow_dev_tokens and not args.init_db, "production_console_required")
         if args.command == "demo":
             with tempfile.TemporaryDirectory(prefix="pipecraft-cc-demo-") as tmp:
                 db_path = Path(tmp) / "demo.db"
@@ -2366,7 +2419,9 @@ def main():
             with ledger.transaction():
                 pass
         tls = build_server_tls(args.cert, args.key)
-        if args.admin_token_file:
+        if production:
+            token = generated = None
+        elif args.admin_token_file:
             token = read_token(args.admin_token_file)
             generated = None
         else:
@@ -2374,14 +2429,14 @@ def main():
             token = secrets.token_hex(24)
             generated = token
         service = ControlCenterService(ledger, allow_dev_tokens=args.allow_dev_tokens)
-        sessions = SessionStore(hashlib.sha256(token.encode("ascii")).hexdigest())
+        sessions = SessionStore(None if production else hashlib.sha256(token.encode("ascii")).hexdigest())
         port = control.number(args.port, 1, 65535)
         with ControlCenterServer((args.host, port), service, sessions, tls=tls) as server:
             scheme = "https" if tls else "http"
             print(f"PipeCraft Control Center listening on {scheme}://{args.host}:{port}", file=sys.stderr, flush=True)
             if generated:
                 print(f"Generated loopback operator token: {generated}", file=sys.stderr, flush=True)
-            server.serve_forever()
+            control.serve_http(server)
         return 0
     except KeyboardInterrupt:
         return 130

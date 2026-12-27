@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import ssl
 import sys
@@ -176,14 +177,9 @@ def ensure_no_symlink(path):
 def sync_dir(path):
     if os.name != "posix":
         return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
 
@@ -222,8 +218,8 @@ def write_immutable_file(target, data):
             tmp_path.unlink(missing_ok=True)
             check(target.read_bytes() == data, "release_conflict", 409)
             return False
-        except OSError:
-            os.replace(tmp_path, target)
+        # No replacing rename fallback. If exclusive creation isn't supported
+        # by the filesystem, reject the release.
         sync_dir(target.parent)
         return True
     except BaseException:
@@ -382,6 +378,7 @@ class Registry:
         db = sqlite3.connect(self.db_path, timeout=15, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version != 1:
             db.close()
@@ -404,11 +401,22 @@ class Registry:
 
     def _blob_dir(self, digest):
         digest_id(digest)
-        path = (self.blobs / digest).resolve()
-        check(path.parent == self.blobs.resolve(), "invalid_path")
+        path = self.blobs / digest
         ensure_no_symlink(self.blobs)
         ensure_no_symlink(path)
         return path
+
+    @contextmanager
+    def authorized(self, who):
+        # A request body can arrive after the operator revoked or rotated a
+        # certificate. Re-check its fingerprint in the data transaction.
+        with self.transaction() as (db, now):
+            current = db.execute("SELECT * FROM principals WHERE principal=? AND enabled=1",
+                                 (who["principal"],)).fetchone()
+            check(current is not None and all(current[key] == who.get(key) for key in
+                  ("role", "tenant", "environment", "pool", "binding", "auth", "fingerprint")),
+                  "forbidden", 403)
+            yield db, now
 
     def allow(self, principal, role, scope, auth, credential, *, binding=None):
         identifier(principal)
@@ -481,7 +489,7 @@ class Registry:
             digest, project_bytes, release_bytes, connections_bytes
         )
         bdir = self._blob_dir(digest)
-        with self.transaction() as (db, now):
+        with self.authorized(who) as (db, now):
             existing = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
             if existing:
                 check(
@@ -518,7 +526,7 @@ class Registry:
         binding, issued, expires = validate_approval_record(digest, approval_bytes, scope)
         app_sha = sha256_hex(approval_bytes)
         bdir = self._blob_dir(digest)
-        with self.transaction() as (db, now):
+        with self.authorized(who) as (db, now):
             rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
             check(rel is not None, "not_found", 404)
             check(
@@ -531,14 +539,17 @@ class Registry:
                    WHERE digest=? AND tenant=? AND environment=? AND pool=? AND binding=?""",
                 (digest, scope[0], scope[1], scope[2], binding),
             ).fetchone()
-            if prev:
-                if prev["sha256"] == app_sha:
-                    return {"digest": digest, "binding": binding, "issued": issued,
-                            "expires": expires, "approved": True, "idempotent": True}
-                check(issued > prev["issued"], "stale_approval", 409)
             app_dir = bdir / "approvals"
             mkdir_private(app_dir)
             target = app_dir / approval_filename(scope[0], scope[1], scope[2], binding)
+            if prev:
+                if prev["sha256"] == app_sha:
+                    ensure_no_symlink(target)
+                    if not target.is_file() or sha256_hex(target.read_bytes()) != app_sha:
+                        write_atomic_replace(target, approval_bytes)
+                    return {"digest": digest, "binding": binding, "issued": issued,
+                            "expires": expires, "approved": True, "idempotent": True}
+                check(issued > prev["issued"], "stale_approval", 409)
             write_atomic_replace(target, approval_bytes)
             db.execute(
                 """INSERT INTO approvals(digest,tenant,environment,pool,binding,issued,expires,sha256,approved_by,approved_at)
@@ -558,7 +569,7 @@ class Registry:
         check(who["role"] in ("ci", "approver"), "forbidden", 403)
         limit = max(1, min(int(limit), 200))
         scope = (who["tenant"], who["environment"], who["pool"])
-        with self.transaction() as (db, now):
+        with self.authorized(who) as (db, now):
             rows = db.execute(
                 """SELECT digest, runtime, has_connections, project_size, published_at
                    FROM releases WHERE tenant=? AND environment=? AND pool=?
@@ -590,7 +601,7 @@ class Registry:
     def get_metadata(self, who, digest):
         digest_id(digest)
         scope = (who["tenant"], who["environment"], who["pool"])
-        with self.transaction() as (db, now):
+        with self.authorized(who) as (db, now):
             rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
             check(rel is not None and (rel["tenant"], rel["environment"], rel["pool"]) == scope,
                   "not_found", 404)
@@ -634,7 +645,7 @@ class Registry:
         check(who["role"] in ("approver", "agent"), "forbidden", 403)
         scope = (who["tenant"], who["environment"], who["pool"])
         bdir = self._blob_dir(digest)
-        with self.transaction() as (db, now):
+        with self.authorized(who) as (db, now):
             rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
             check(rel is not None and (rel["tenant"], rel["environment"], rel["pool"]) == scope,
                   "not_found", 404)
@@ -651,6 +662,7 @@ class Registry:
             if filename == "connections.json":
                 check(bool(rel["has_connections"]), "not_found", 404)
             if filename == "approval.json":
+                ensure_no_symlink(bdir / "approvals")
                 path = bdir / "approvals" / approval_filename(*scope, who["binding"])
             else:
                 path = bdir / filename
@@ -951,6 +963,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     reg = Registry(args.root)
     try:
+        production = os.environ.get("PIPECRAFT_PRODUCTION") == "1"
+        if production:
+            check(not getattr(args, "dev_loopback", False) and not getattr(args, "token_file", None),
+                  "mtls_required")
+            if args.command != "init":
+                with reg.transaction() as (db, _):
+                    check(not db.execute("SELECT 1 FROM principals WHERE auth='token' AND enabled=1 LIMIT 1").fetchone(),
+                          "dev_identity_enabled")
+                    check(not db.execute("SELECT 1 FROM releases WHERE has_connections=1 LIMIT 1").fetchone(),
+                          "private_bindings_required")
         if args.command == "init":
             reg.init()
             print(json.dumps({"initialized": True}))
@@ -984,8 +1006,15 @@ def main(argv=None):
             else:
                 check(all((args.ca, args.cert, args.key)), "tls_required")
                 tls = tls_context(args.cert, args.key, args.ca)
-            reg.init()
+            if not production:
+                reg.init()
             server = Server((args.host, args.port), reg, tls=tls)
+            server.daemon_threads = False
+            if threading.current_thread() is threading.main_thread():
+                def stop(_signum, _frame):
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                signal.signal(signal.SIGTERM, stop)
             print(json.dumps({"listening": f"{args.host}:{server.server_port}",
                               "tls": tls is not None}), flush=True)
             try:

@@ -101,7 +101,7 @@ pub struct Control {
     metrics_supported: AtomicBool,
 }
 
-fn tls_builder(store: &Store, identity: &str) -> Result<reqwest::blocking::ClientBuilder> {
+pub(crate) fn tls_builder(store: &Store, identity: &str) -> Result<reqwest::blocking::ClientBuilder> {
     let roots = Certificate::from_pem_bundle(&store.trust("ca.pem", 65536)?)?;
     ensure!(!roots.is_empty(), "empty CA bundle");
     let client = Identity::from_pem(&store.trust(identity, 65536)?)?;
@@ -178,6 +178,17 @@ pub struct RegistryClient {
     principal: String,
     token: Option<String>,
 }
+
+#[derive(Debug)]
+pub struct RegistryUnavailable;
+
+impl std::fmt::Display for RegistryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private registry unavailable")
+    }
+}
+
+impl std::error::Error for RegistryUnavailable {}
 
 // CI and approval commands accept a URL argument as well as the provisioned
 // configuration. Reject misdirected package transfers before opening a socket.
@@ -317,7 +328,10 @@ impl RegistryClient {
         let resp = self
             .auth(self.client.get(url))
             .send()
-            .map_err(|_| anyhow::anyhow!("private registry connection failed"))?;
+            .map_err(|_| RegistryUnavailable)?;
+        if resp.status().is_server_error() || matches!(resp.status().as_u16(), 408 | 429) {
+            return Err(RegistryUnavailable.into());
+        }
         ensure!(
             resp.status().as_u16() == 200,
             "private registry refused fetch (HTTP {})",
@@ -331,7 +345,7 @@ impl RegistryClient {
         let mut data = Vec::new();
         resp.take((limit + 1) as u64)
             .read_to_end(&mut data)
-            .context("registry read failed")?;
+            .map_err(|_| RegistryUnavailable)?;
         ensure!(data.len() <= limit, "oversized registry reply");
         if let Some(expected) = expected_sha {
             ensure!(sha(&data) == expected, "registry digest header mismatch");

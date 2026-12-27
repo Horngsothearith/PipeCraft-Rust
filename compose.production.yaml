@@ -1,0 +1,86 @@
+# Control plane only. Customer registry and worker identities stay off this host.
+name: pipecraft-production
+x-service: &service
+  platform: linux/amd64
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  stop_grace_period: 45s
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+  mem_limit: 512m
+  pids_limit: 128
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "5"}
+
+x-server: &server
+  <<: *service
+  build:
+    context: .
+    dockerfile: deploy/agent/docker/Dockerfile
+    target: production-control
+  environment:
+    PIPECRAFT_PRODUCTION: "1"
+    PIPECRAFT_AUTHORITY_ID: ${PIPECRAFT_AUTHORITY_ID:?Supply the active ledger generation}
+  volumes:
+    - ${PIPECRAFT_CONTROL_DIR:?Supply the private API configuration directory}:/control:ro
+
+x-api: &api
+  <<: *server
+  command: [python, -B, control.py, --db, "@/control/ledger.dsn", serve, --host, 0.0.0.0,
+            --port, "9443", --ca, /control/ca.pem, --cert, /control/server.pem, --key, /control/server.key]
+  networks: [requests, ledger-net]
+  healthcheck:
+    test: [CMD, python, -B, production_health.py, api]
+    interval: 15s
+    start_interval: 2s
+    start_period: 20s
+    timeout: 12s
+    retries: 3
+
+services:
+  control-a:
+    <<: *api
+  control-b:
+    <<: *api
+  control:
+    <<: *service
+    image: haproxy:3.2-alpine@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62
+    networks: [requests, edge]
+    volumes:
+      - ./deploy/agent/docker/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "${PIPECRAFT_API_BIND:-127.0.0.1}:${PIPECRAFT_API_PORT:-443}:443"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8404/ready"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 20s
+      timeout: 4s
+      retries: 3
+  console:
+    <<: *server
+    networks: [ledger-net, operator]
+    volumes:
+      - ${PIPECRAFT_CONSOLE_DIR:?Supply the private console configuration directory}:/control:ro
+    ports:
+      - "127.0.0.1:${PIPECRAFT_PRODUCTION_CONSOLE_PORT:-8643}:8443"
+    command: [python, -B, control_center.py, serve, --db, "@/control/ledger.dsn", --host, 0.0.0.0,
+              --port, "8443", --cert, /control/server.pem, --key, /control/server.key]
+    healthcheck:
+      test: [CMD, python, -B, production_health.py, console]
+      interval: 15s
+      start_interval: 2s
+      start_period: 20s
+      timeout: 12s
+      retries: 3
+
+networks:
+  requests: {internal: true}
+  ledger-net: {}
+  edge: {}
+  operator: {}

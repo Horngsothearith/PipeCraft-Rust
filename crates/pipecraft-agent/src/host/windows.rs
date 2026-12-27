@@ -96,19 +96,107 @@ static RESULT: Mutex<Option<io::Result<()>>> = Mutex::new(None);
 // Serialize transitions so a late STOP never overrides SERVICE_STOPPED.
 static SERVICE: Mutex<usize> = Mutex::new(0);
 
+fn check_service_identity() -> io::Result<()> {
+    // Compare the token user SID, not membership of a service group.
+    // SAFETY: buffers are aligned and include space for the maximum-length
+    // SID. Both SID pointers stay valid until EqualSid returns.
+    unsafe {
+        let mut raw = null_mut();
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw))?;
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut user = [0u64; 32];
+        let mut size = 0;
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut size,
+        ))?;
+        let mut expected = [0u64; 16];
+        let mut expected_len = size_of_val(&expected) as u32;
+        let mut domain = [0u16; 256];
+        let mut domain_len = domain.len() as u32;
+        let mut kind = 0;
+        check(LookupAccountNameW(
+            null(),
+            windows_sys::core::w!("NT SERVICE\\PipeCraftAgent"),
+            expected.as_mut_ptr().cast(),
+            &mut expected_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        ))?;
+        let user = &*user.as_ptr().cast::<TOKEN_USER>();
+        if EqualSid(user.User.Sid, expected.as_mut_ptr().cast()) == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+// The DB adapter runs in the supervisor. Bound the whole service, including
+// its nested one-process CSV job. The service itself must outlive handle close
+// to report SERVICE_STOPPED, so kill-on-close belongs to the runner job only.
+pub(crate) fn limit_service() -> io::Result<OwnedHandle> {
+    // SAFETY: the owned handle and input buffers live across both calls.
+    unsafe {
+        let raw = CreateJobObjectW(null(), null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = 2;
+        limits.JobMemoryLimit = 2 * 1024 * 1024 * 1024;
+        check(SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        ))?;
+        let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: 5000 },
+        };
+        check(SetInformationJobObject(
+            raw,
+            JobObjectCpuRateControlInformation,
+            (&cpu as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+            size_of_val(&cpu) as u32,
+        ))?;
+        check(AssignProcessToJobObject(raw, GetCurrentProcess()))?;
+        Ok(job)
+    }
+}
+
+pub(super) fn service_ready() -> io::Result<()> {
+    let handle = SERVICE.lock().unwrap();
+    if *handle == 0 {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    status(*handle, SERVICE_RUNNING, 0)
+}
+
 fn status(handle: usize, state: u32, exit: u32) -> io::Result<()> {
     let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
     let value = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN
         } else {
             0
         },
         dwWin32ExitCode: exit,
         dwCheckPoint: u32::from(pending),
-        dwWaitHint: if pending { 30_000 } else { 0 },
+        dwWaitHint: match state {
+            SERVICE_START_PENDING => 30_000,
+            SERVICE_STOP_PENDING => 90_000,
+            _ => 0,
+        },
         ..Default::default()
     };
     // SAFETY: handle belongs to the active service and value lives through the call.
@@ -117,7 +205,7 @@ fn status(handle: usize, state: u32, exit: u32) -> io::Result<()> {
 
 unsafe extern "system" fn control(event: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     match event {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
             let current = SERVICE.lock().unwrap();
             if *current != 0 {
                 request_stop();
@@ -142,8 +230,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             let mut current = SERVICE.lock().unwrap();
             *current = handle;
             status(handle, SERVICE_START_PENDING, 0)?;
-            status(handle, SERVICE_RUNNING, 0)?;
         }
+        check_service_identity()?;
+        let _job = limit_service()?;
         let callback = CALLBACK
             .lock()
             .unwrap()
@@ -523,17 +612,11 @@ mod tests {
     fn quoted_arg_escapes_trailing_backslashes_and_preserves_unicode() {
         let mut buf = Vec::new();
         push_quoted_arg(&mut buf, OsStr::new(r"C:\データ\Café\"));
-        assert_eq!(
-            String::from_utf16(&buf).unwrap(),
-            r#""C:\データ\Café\\""#
-        );
+        assert_eq!(String::from_utf16(&buf).unwrap(), r#""C:\データ\Café\\""#);
 
         buf.clear();
         push_quoted_arg(&mut buf, OsStr::new(r#"C:\a\"b\\"#));
-        assert_eq!(
-            String::from_utf16(&buf).unwrap(),
-            r#""C:\a\\\"b\\\\""#
-        );
+        assert_eq!(String::from_utf16(&buf).unwrap(), r#""C:\a\\\"b\\\\""#);
     }
 
     #[test]

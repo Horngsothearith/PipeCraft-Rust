@@ -1220,6 +1220,9 @@ fn widen_columns(
     Ok(())
 }
 
+pub(crate) const PRIVATE_UPSERT_ONLY: &str =
+    "Upsert by key requires a private PostgreSQL worker. Export the design to private Git.";
+
 pub fn execute_output(
     workspace: &Workspace,
     output: &Step,
@@ -1244,6 +1247,9 @@ pub fn execute_output_with_progress(
     let connection_name = v.first().map(String::as_str).unwrap_or("");
     let table_name = v.get(1).map(String::as_str).unwrap_or("");
     let action = v.get(2).map(String::as_str).unwrap_or("Append rows");
+    if commit && action == crate::project::UPSERT_BY_KEY {
+        return Err(FlowError::invalid(PRIVATE_UPSERT_ONLY));
+    }
     let batch_text = v.get(3).map(String::as_str).unwrap_or("500");
     let policy = v.get(4).map(String::as_str).unwrap_or("Show error");
 

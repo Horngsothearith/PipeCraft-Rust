@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,40 @@ def run_cmd(args):
     if res.returncode != 0:
         raise AssertionError(f"command failed ({res.returncode}): {args}\n{res.stderr}\n{res.stdout}")
     return res.stdout
+
+
+class ProductionSessionTests(unittest.TestCase):
+    def test_named_only_session_and_rate_limits(self):
+        now = 1000
+        sessions = control_center.SessionStore(None, clock=lambda: now)
+        self.assertFalse(sessions.verify_admin_token(ADMIN_TOKEN))
+        for _ in range(20):
+            sessions.admit_login("peer")
+        with self.assertRaises(control.Error) as rejected:
+            sessions.admit_login("peer")
+        self.assertEqual(rejected.exception.status, 429)
+        sessions.admit_login("different-peer")
+        now += 60
+        sessions.admit_login("peer")
+        sid, csrf = sessions.create("user:alice")
+        now += 1800
+        self.assertIsNone(sessions.get_session(sid))
+        sid, csrf = sessions.create("user:alice")
+        for _ in range(31):
+            now += 900
+            self.assertEqual(sessions.get_session(sid), (csrf, "user:alice"))
+        now += 900
+        self.assertIsNone(sessions.get_session(sid))
+
+    def test_no_production_demo_or_shared_operator_access(self):
+        env = dict(os.environ, PIPECRAFT_PRODUCTION="1")
+        for args in (["demo"], ["serve", "--db", "local.db"],
+                     ["serve", "--db", "@db", "--cert", "tls.crt", "--key", "tls.key",
+                      "--admin-token-file", "shared-token"]):
+            result = subprocess.run([sys.executable, "-B", str(Path(control_center.__file__)), *args],
+                                    capture_output=True, timeout=10, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stderr)["error"], "production_console_required")
 
 
 class ControlCenterTests(unittest.TestCase):

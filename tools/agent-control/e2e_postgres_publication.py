@@ -31,7 +31,7 @@ from pathlib import Path
 
 class Interrupted(control.Handler):
     def reply(self, status, obj=None):
-        if status == 200 and self.path == '/runs/recover/permit':
+        if status == 200 and self.path in ('/runs/recover/permit', '/runs/upsert/permit'):
             # The grant is durable but the response never reaches the worker.
             self.close_connection = True
             return
@@ -42,6 +42,9 @@ class Interrupted(control.Handler):
             control.execute(control.parser().parse_args(['--db', 'test.db', 'cancel', '--run-id', 'cancel']))
         if self.path == '/runs/recover/finish' and not Path('interrupted').exists():
             Path('interrupted').touch()
+            raise control.Error(503, 'unavailable')
+        if self.path == '/runs/upsert/finish' and not Path('upsert-interrupted').exists():
+            Path('upsert-interrupted').touch()
             raise control.Error(503, 'unavailable')
         return super().dispatch()
 
@@ -188,12 +191,12 @@ class DatabasePublisher(unittest.TestCase):
     def once(self, fail=False):
         return self.agent("serve", "--config", CONFIG, "--once", fail=fail)
 
-    def launch(self, name, *, limit=1001, target="dbOutput", approve=True):
-        writer = ["publisher", "public.exported", "Append rows", "111", "Show error"]
+    def launch(self, name, *, limit=1001, target="dbOutput", approve=True, writer=None, query=QUERY):
+        writer = writer or ["publisher", "public.exported", "Append rows", "111", "Show error"]
         project = {
             "version": 2, "name": "Private snapshot " + name,
             "steps": [
-                {"component": "dbInput", "values": ["reader", QUERY, str(limit)], "key": "source"},
+                {"component": "dbInput", "values": ["reader", query, str(limit)], "key": "source"},
                 {"component": "filter", "values": ["id", "Does not equal", "2"], "key": "keep"},
                 {"component": target, "values": writer if target == "dbOutput" else ["records", "CSV"], "key": "out"},
             ],
@@ -302,6 +305,94 @@ records = Path("test.db").read_bytes()
 for sentinel in (b'private-payload', b'publishonly', b'sourceonly', b'public.exported', b'public.source_rows'):
     assert sentinel not in records
 """)
+
+    def test_04_keyed_upsert_permissions_rollback_and_replay(self):
+        self.sql("""
+            CREATE TABLE public.keyed(id integer NOT NULL, payload text);
+            INSERT INTO public.keyed VALUES (1,'old'), (2,'rejected'), (2000,'outside');
+            GRANT SELECT, INSERT ON public.keyed TO pc_writer;
+            UPDATE public.source_rows SET payload = 'incoming-' || id;
+        """)
+        writer = ["publisher", "public.keyed", "Upsert by key", "111", "Show error", "id"]
+        query = "SELECT id, payload FROM public.source_rows ORDER BY id"
+
+        def before():
+            self.assertEqual(self.sql("SELECT string_agg(payload, ',' ORDER BY id) FROM keyed"),
+                             "old,rejected,outside")
+            for table in ("receipts", "progress"):
+                self.assertEqual(self.sql(f"SELECT count(*) FROM pipecraft.{table} WHERE output_id = "
+                                          "'db:publisher/public.keyed'"), "0")
+
+        def reject(name, source=query):
+            self.launch(name, writer=writer, query=source)
+            self.once(fail=True)
+            self.assertEqual(self.admin("show", "--run-id", name)["code"], "validation_error")
+            before()
+
+        self.sql("GRANT UPDATE (payload) ON keyed TO pc_writer")
+        reject("no-key")
+        self.sql("ALTER TABLE keyed ADD CONSTRAINT keyed_pk PRIMARY KEY (id); "
+                 "REVOKE UPDATE (payload) ON keyed FROM pc_writer")
+        reject("no-update")
+        self.sql("GRANT UPDATE ON keyed TO pc_writer")
+        reject("can-edit-key")
+        self.sql("REVOKE UPDATE ON keyed FROM pc_writer; GRANT UPDATE (payload) ON keyed TO pc_writer; "
+                 "GRANT DELETE ON pipecraft.receipts TO pc_writer")
+        reject("mutable-evidence")
+        self.sql("REVOKE DELETE ON pipecraft.receipts FROM pc_writer")
+        self.sql("ALTER TABLE pipecraft.receipts DROP CONSTRAINT marker_required")
+        reject("missing-progress-constraint")
+        self.sql("ALTER TABLE pipecraft.receipts ADD CONSTRAINT marker_required "
+                 "FOREIGN KEY (run_id,output_id) REFERENCES pipecraft.progress(run_id,output_id) "
+                 "DEFERRABLE INITIALLY DEFERRED")
+        # Duplicates are separated by nine batches and must be caught before a grant.
+        reject("duplicate-key", "SELECT CASE WHEN id=1001 THEN 1 ELSE id END AS id, payload "
+                                "FROM public.source_rows ORDER BY source_rows.id")
+        reject("null-key", "SELECT NULLIF(id,1001) AS id, payload FROM public.source_rows")
+        self.launch("upsert", writer=writer, query=query)
+        self.once(fail=True)
+        self.assertEqual(self.state("upsert"), "committing")
+        pending = self.read(PENDING)
+        self.assertEqual(pending["phase"], "prepared")
+        self.assertEqual(pending["database"]["upsert"]["key"], "id")
+        before()
+        # Changing the arbiter after a lost permit reply must block publication.
+        self.sql("ALTER TABLE keyed RENAME CONSTRAINT keyed_pk TO renamed_key")
+        self.once(fail=True)
+        granted = self.read(PENDING)
+        self.assertEqual(granted["phase"], "granted")
+        before()
+        self.sql("ALTER TABLE keyed RENAME CONSTRAINT renamed_key TO keyed_pk; "
+                 "ALTER TABLE pipecraft.progress ADD CONSTRAINT no_upsert CHECK (run_id <> 'upsert')")
+        self.once(fail=True)
+        before()
+        self.sql("ALTER TABLE pipecraft.progress DROP CONSTRAINT no_upsert; "
+                 "UPDATE source_rows SET payload = 'changed-after-grant'")
+        self.once(fail=True)
+        self.assertEqual(self.read(PENDING)["phase"], "published")
+        self.assertEqual(self.sql("SELECT count(*) FROM keyed WHERE payload = 'incoming-' || id"), "1000")
+        self.assertEqual(self.sql("SELECT count(*) FROM keyed"), "1002")
+        self.assertEqual(self.sql("SELECT payload FROM keyed WHERE id IN (2, 2000) ORDER BY id"),
+                         "rejected\noutside")
+        original_xmin = self.sql("SELECT xmin::text FROM keyed WHERE id = 1")
+        # A lost commit reply must verify the remote receipt without issuing a
+        # second UPDATE, even if the destination has the same visible values.
+        write_file(self.worker, PENDING, json.dumps(granted))
+        docker("exec", self.worker, "rm", "/state/journal/upsert.receipt.json")
+        self.once()
+        self.assertEqual(self.state("upsert"), "done")
+        self.assertEqual(self.sql("SELECT xmin::text FROM keyed WHERE id = 1"), original_xmin)
+        self.assertEqual(self.sql("SELECT row_count,source_rows FROM pipecraft.receipts "
+                                  "JOIN pipecraft.progress USING (run_id,output_id) "
+                                  "WHERE run_id='upsert'"), "1000|1001")
+        # A distinct approved run ID may update the same keys and record its own receipt.
+        self.launch("upsert-next", writer=writer, query=query)
+        self.once()
+        self.assertEqual(self.state("upsert-next"), "done")
+        self.assertEqual(self.sql("SELECT count(*) FROM keyed WHERE payload = 'changed-after-grant'"), "1000")
+        self.assertEqual(self.sql("SELECT count(*) FROM keyed"), "1002")
+        self.assertEqual(self.sql("SELECT count(*) FROM pipecraft.receipts "
+                                  "WHERE output_id='db:publisher/public.keyed'"), "2")
 
 
 if __name__ == "__main__":

@@ -23,8 +23,13 @@ while [ "$#" -gt 0 ]; do
         *) break ;;
     esac
 done
-[ "$#" -eq 7 ] || fail "Usage: $0 [--check] [--private-registry-url URL] [--allow-db] BIN_DIR AGENT HTTPS_ORIGIN TENANT ENVIRONMENT POOL BINDING"
+[ "$#" -eq 7 ] || fail "Usage: $0 [--check] --private-registry-url URL [--allow-db] BIN_DIR AGENT HTTPS_ORIGIN TENANT ENVIRONMENT POOL BINDING"
+[ -n "$registry_url" ] || fail 'A private registry URL is required for the native service.'
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'Requires Linux x86-64'
+if [ "$allow_db" -eq 1 ]; then
+    command -v odbcinst >/dev/null && odbcinst -q -d -n 'PostgreSQL Unicode' >/dev/null ||
+        fail 'Install the x64 PostgreSQL Unicode ODBC driver and unixODBC first.'
+fi
 
 src=$(CDPATH='' cd -- "$1" && pwd -P)
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
@@ -35,7 +40,7 @@ shift
 initialize() {
     set -- "$1/pipecraft-agent" init --root "$2" --agent "$3" --endpoint "$4" \
         --tenant "$5" --environment "$6" --pool "$7" --binding "$8"
-    if [ -n "$registry_url" ]; then set -- "$@" --private-registry-url "$registry_url"; fi
+    set -- "$@" --private-registry-url "$registry_url"
     if [ "$allow_db" -eq 1 ]; then set -- "$@" --allow-db; fi
     "$@"
 }
@@ -54,7 +59,7 @@ fi
 
 [ "$(id -u)" -eq 0 ] || fail 'Installation requires root. Use --check to verify as an ordinary user.'
 [ -d /run/systemd/system ] || fail 'Installation requires a running systemd host'
-for cmd in install useradd systemctl getent chown; do
+for cmd in install useradd systemctl getent chown systemd-analyze; do
     command -v "$cmd" >/dev/null || fail "Missing $cmd"
 done
 
@@ -79,5 +84,6 @@ initialize "$bin" "$state" "$@"
 install -m 0600 /dev/null "$state/.agent.lock"
 chown -R "$account:$account" "$state"
 install -m 0644 -o root -g root "$here/pipecraft-agent.service" "$unit"
+systemd-analyze verify "$unit"
 systemctl daemon-reload
 printf '%s\n' "Installed and stopped. Provision $state/trust and enroll the agent before enabling pipecraft-agent.service."

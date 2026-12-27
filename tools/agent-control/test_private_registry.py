@@ -149,6 +149,29 @@ class PrivateRegistryLoopbackTests(unittest.TestCase):
         h.update(extra)
         return h
 
+    def test_revoked_request_cannot_commit_with_a_stale_identity(self):
+        who = self.reg.authenticate("token", self.tokens["ci-01"].encode())
+        self.reg.revoke("ci-01")
+        with self.assertRaises(pr.Error) as rejected:
+            self.reg.publish_bundle(who, *make_bundle())
+        self.assertEqual(rejected.exception.status, 403)
+        self.reg.allow("ci-01", "ci", ("demo", "qa", "default"), "token", secrets.token_bytes(24))
+        with self.assertRaises(pr.Error):
+            self.reg.list_releases(who)
+
+    def test_reapprove_repairs_interrupted_file_write(self):
+        digest, proj, rel, _ = make_bundle()
+        who = lambda name: self.reg.authenticate("token", self.tokens[name].encode())
+        self.reg.publish_bundle(who("ci-01"), digest, proj, rel)
+        approval = make_approval(digest)
+        self.reg.approve_digest(who("app-01"), digest, approval)
+        folder = self.reg.blobs / digest / "approvals"
+        (folder / pr.approval_filename("demo", "qa", "default", "v1")).write_bytes(b"interrupted")
+        with self.assertRaises(pr.Error):
+            self.reg.fetch_file(who("ag-v1"), digest, "approval.json")
+        self.reg.approve_digest(who("app-01"), digest, approval)
+        self.assertEqual(self.reg.fetch_file(who("ag-v1"), digest, "approval.json"), approval)
+
     def test_full_three_role_lifecycle_and_separation_of_duties(self):
         status, _, body = http_req(self.port, "GET", "/health")
         self.assertEqual(status, 200)

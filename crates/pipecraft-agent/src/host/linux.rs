@@ -13,10 +13,19 @@ extern "C" fn stop(_: libc::c_int) {
 
 pub(super) fn serve(service: bool, callback: Callback) -> io::Result<()> {
     if service {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use serve under systemd",
-        ));
+        // SAFETY: service startup runs before worker threads. No lookup can
+        // invalidate getpwnam's borrowed record during this identity check.
+        unsafe {
+            let user = libc::getpwnam(c"pipecraft-agent".as_ptr());
+            if user.is_null()
+                || libc::geteuid() == 0
+                || libc::geteuid() != (*user).pw_uid
+                || libc::getegid() != (*user).pw_gid
+                || libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
     }
     // SAFETY: valid initialized sigaction with a static signal handler.
     unsafe {
@@ -28,7 +37,31 @@ pub(super) fn serve(service: bool, callback: Callback) -> io::Result<()> {
             checked(libc::sigaction(sig, &action, std::ptr::null_mut()) as _)?;
         }
     }
-    callback(STOP.get().unwrap().clone())
+    let result = callback(STOP.get().unwrap().clone());
+    if service {
+        let _ = notify(b"STOPPING=1");
+    }
+    result
+}
+
+fn notify(message: &[u8]) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let socket = std::env::var_os("NOTIFY_SOCKET").ok_or(io::ErrorKind::NotConnected)?;
+    let addr = match socket.as_bytes() {
+        [b'@', name @ ..] if !name.is_empty() => SocketAddr::from_abstract_name(name)?,
+        [b'/', ..] => SocketAddr::from_pathname(&socket)?,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let client = UnixDatagram::unbound()?;
+    client.set_write_timeout(Some(Duration::from_secs(2)))?;
+    client.send_to_addr(message, &addr)?;
+    Ok(())
+}
+
+pub(super) fn service_ready() -> io::Result<()> {
+    notify(b"READY=1\nSTATUS=Local checks passed. Connecting to control.")
 }
 
 pub(super) fn plain(_: &Path, meta: &fs::Metadata) -> io::Result<bool> {

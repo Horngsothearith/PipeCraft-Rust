@@ -16,6 +16,12 @@ import log_store
 
 
 class LogStoreValidationTests(unittest.TestCase):
+    def test_production_cannot_inherit_an_external_sink_from_a_backup(self):
+        with mock.patch.dict(os.environ, PIPECRAFT_PRODUCTION="1"):
+            cfg, password, _ = log_store._read_config_from_db(None)
+            self.assertTrue(cfg["enabled"] and log_store.uses_builtin_ledger(cfg))
+            self.assertEqual(password, "")
+
     def test_validate_default_sqlite_and_custom_sqlite(self):
         cfg, pw_op = log_store.validate_log_config({})
         self.assertEqual(cfg["backend"], "sqlite")

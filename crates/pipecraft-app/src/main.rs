@@ -4491,6 +4491,16 @@ impl PipeCraftApp {
                 ui.add_space(10.0);
 
                 for (fi, field) in def.fields.iter().enumerate() {
+                    if step_id == "dbOutput" && fi == 5 {
+                        if new_values[2] != pipecraft_core::project::UPSERT_BY_KEY {
+                            new_values.truncate(fi);
+                            continue;
+                        }
+                        new_values.resize_with(fi + 1, String::new);
+                        ui.label(RichText::new(
+                            "Preview locally. Export to private Git to run on a PostgreSQL worker. Use Show error and a unique, non-null integer key."
+                        ).size(12.0).color(pal.muted));
+                    }
                     ui.label(RichText::new(field.label).size(12.0).strong().color(pal.ink));
                     let val = &mut new_values[fi];
                     match field.kind {

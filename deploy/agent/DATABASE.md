@@ -1,12 +1,12 @@
 # PostgreSQL database pool
 
-Use this opt-in path for a bounded, append-only job in the customer network. The scheduling ledger and the publication database serve different purposes. **Run the publication SQL only on the destination.** The scheduler never needs credentials for either the source or the destination.
+Use this opt-in path for bounded PostgreSQL jobs in the customer network. A signed design can append new rows or insert and update rows by one integer key. The scheduling ledger and the publication database serve different purposes. **Run the publication SQL only on the destination.** The scheduler never needs credentials for either the source or the destination.
 
 ## Prepare the destination
 
-1. Create a dedicated read-only login for the source and a different publisher login for the destination. Give each login access only to the required database, schemas and objects. The agent rejects PostgreSQL superusers and roles with database creation, role creation, replication or row-security bypass privileges. Review inherited privileges and functions accessible to the reader.
-2. Have the destination owner create the final, ordinary logged table. Match the approved output names, case and types. Use a destination database dedicated to the deployment scope. Avoid nontransactional trigger side effects. The worker does not create or alter tables.
-3. As the destination owner, run [postgres-publication.sql](postgres-publication.sql) once. The script creates one installation ID, an append-only receipt table and a progress table with mutually required keys. It fails on an existing `pipecraft` schema. Preserve that schema across upgrades.
+1. Create a dedicated read-only login for the source and a different publisher login for the destination. Give each login access only to the required database, schemas and objects. The agent rejects PostgreSQL superusers, roles with administrative attributes and membership in server-file or server-program roles. Review inherited privileges and functions accessible to the reader.
+2. Have the destination owner create the final, ordinary logged table without identity or generated columns. Match the complete approved output including column names, case and types. Use a destination database dedicated to the deployment scope. Require a writable primary with `fsync` enabled. The agent rejects active user triggers, row security, rewrite rules and table inheritance on the target and publication evidence. The worker does not create or alter tables.
+3. As the destination owner, run [postgres-publication.sql](postgres-publication.sql) once. The script creates one installation ID, an append-only receipt table and a progress table with mutually required keys. It fails on an existing `pipecraft` schema. Preserve that schema across upgrades. The worker verifies the primary keys and both foreign keys before a permit and again during recovery.
 4. Adapt these example grants to your logins and tables. Run the first grant on the source and the other grants on the destination. Grant schema usage separately if required by your database policy.
 
 ```sql
@@ -18,7 +18,26 @@ GRANT SELECT ON pipecraft.installation TO pc_writer;
 GRANT SELECT, INSERT ON pipecraft.receipts, pipecraft.progress TO pc_writer;
 ```
 
-The publisher reads metadata and verifies receipts. Keep table ownership, schema creation, update, deletion, truncation and role administration with the DBA. Keep the target and the two evidence tables in the same database.
+The publisher reads metadata and verifies receipts. Keep table ownership, database and schema creation, deletion, truncation, trigger creation and role administration with the DBA. Do not allow the publisher to modify the installation ID or update the evidence tables. Keep the target and evidence in the same database. Check privileges inherited from `PUBLIC` and other roles. In particular, older PostgreSQL installations may grant schema creation to everyone on `public`. Use a private target schema or have the DBA restrict its grants.
+
+### Optional keyed updates
+
+For example, the DBA can provision a paid order destination and allow the publisher to update only the two non-key columns.
+
+```sql
+CREATE TABLE public.paid_orders (
+    order_id bigint PRIMARY KEY,
+    status text,
+    amount numeric(12,2)
+);
+GRANT SELECT, INSERT, UPDATE (status, amount) ON public.paid_orders TO pc_writer;
+```
+
+Use **Upsert by key** with **Unique key column** set to `order_id`. Match the column name exactly. Use a single non-null `smallint`, `integer` or `bigint` with an immediate primary key or unique constraint. Identity and generated keys, partial indexes, composite keys and deferred constraints are unsupported. The worker checks every input key and rejects missing, blank, out-of-range or duplicate values before requesting a permit, including duplicates across batches. A table-wide `UPDATE` grant would also permit key changes and fails preflight. Grant `UPDATE` on every non-key column.
+
+The signed job format for this example uses `["publisher","public.paid_orders","Upsert by key","500","Show error","order_id"]` as its DB Output values. Existing append jobs keep five fields. Studio permits preview and private Git export. Direct desktop execution and bundled development publishing reject this action. Use the updated Studio and agents throughout the pool before scheduling a keyed job.
+
+A successful run inserts new keys and updates all non-key columns of existing keys. Omitted keys are preserved. The job pins the constraint and index identities while staging. An alteration between staging and publication can block a granted run until reconciled. Schedule one writer per overlapping key range. Distinct run IDs can overwrite each other in commit order and do not implement a source-version ordering rule.
 
 ## Provision a dedicated worker
 
@@ -67,10 +86,10 @@ The native supervisor stages database work in a monitored thread and opens separ
 
 - Use at most one **DB Input** and one terminal writer. Use a single reviewed `SELECT` against a bounded slice, with a deterministic ordering when it affects the result. SQL batches, comments, DB Row, DB Connection and mixed or multiple outputs are rejected. DB Input can feed a single CSV writer.
 - Set an explicit source limit. A value of `0` means the engine cap of 100,000 rows. The reader requests one additional row. For a limit of 1,000 the 1,001st row fails the attempt before a permit. A SQL limit within the query defines the slice itself.
-- For **DB Output**, choose the separate publisher binding, the existing destination table, **Append rows**, **Show error** and a batch size from 1 to 10,000. A missing schema defaults to `public`. Every batch shares one transaction.
+- For **DB Output**, choose the separate publisher binding, the existing destination table, **Append rows** or **Upsert by key**, **Show error** and a batch size from 1 to 10,000. A missing schema defaults to `public`. Every batch shares one transaction.
 - Export, sign and independently approve the digest for the database pool. Register only the release reference with the control service. Never substitute a desktop connection bundle for the local bindings.
 
-The worker reads in a repeatable-read, read-only transaction, pins the source and profile hashes and runs the graph once. It checks the target schema, seals the full output and journals the attempt before requesting a permit. On a confirmed grant it checks the destination identity, claims the unique `(run_id, output_id)` receipt, inserts the sealed rows and records progress in one PostgreSQL transaction. A fresh connection verifies the evidence before acknowledgement.
+The worker reads in a repeatable-read, read-only transaction, pins the source and profile hashes and runs the graph once. It checks the target schema, seals the full output and journals the attempt before requesting a permit. On a confirmed grant it checks the destination identity, claims the unique `(run_id, output_id)` receipt, writes the sealed rows and records progress in one PostgreSQL transaction. A fresh connection verifies the evidence before acknowledgement. Writes use synchronous commit. Lock waits are bounded to ten seconds or the configured worker timeout, whichever is shorter. The worker also sets statement and idle-transaction timeouts and checks the elapsed time before each batch and commit. An uncertain commit remains pending for reconciliation.
 
 ```sql
 SELECT run_id, output_id, binding, release_sha256, output_sha256,
@@ -87,4 +106,14 @@ The database lane uses the desktop engine's string-based cells. A database NULL 
 
 Retain the agent's private state volume, including snapshots, seals and journals, throughout the replay window. A restart consults the scheduler before continuing. A confirmed grant with matching remote evidence can finish without a second insert. A rolled-back transaction can retry from the seal. A conflicting receipt, changed binding, changed destination or uncertain grant blocks publication. A completed local receipt allows verification only. Pause dispatch and reconcile the agent journal, ledger and destination before restoring any of them from backup. Never clear a pending grant to force another attempt.
 
-From the Rust workspace root, run `python -B tools/agent-control/e2e_postgres_publication.py`. The test builds the Linux worker and starts PostgreSQL 16 with TLS, unixODBC, the scheduler, a private registry, CI and an independent approver in disposable containers sharing a loopback network. It checks missing approval, CA rejection, overflow, cancellation, a CSV sink, a lost permit reply, rollback after a failing progress insert, changed source data, binding and schema drift, conflicting evidence and replay without duplicate rows. The test uses the scheduler's development ledger and loopback tokens for control and registry traffic. Verify the production mTLS identities and database permissions separately before enabling schedules.
+From the Rust workspace root, run `python -B tools/agent-control/e2e_postgres_publication.py`. The test builds the Linux worker and starts PostgreSQL 16 with TLS, unixODBC, the scheduler, a private registry, CI and an independent approver in disposable containers sharing a loopback network. It checks missing approval, CA rejection, overflow, cancellation, a CSV sink, a lost permit reply, rollback after a failing progress insert, changed source data, binding and schema drift, conflicting evidence and replay without duplicate rows. It also checks keyed updates, disallowed grants, missing and duplicate keys, changed constraints and unchanged PostgreSQL row versions after a replay.
+
+To qualify the installed native driver, run the following on the Windows build host with Docker and OpenSSL available. Linux can use `PIPECRAFT_AGENT="$PWD/target/release/pipecraft-agent" python3 -B tools/agent-control/e2e_native_postgres.py` after building the native binaries.
+
+```powershell
+cargo build --locked --release -p pipecraft-agent --bins
+$env:PIPECRAFT_AGENT = (Resolve-Path .\target\release\pipecraft-agent.exe).Path
+python -B tools/agent-control/e2e_native_postgres.py
+```
+
+The native test connects to a disposable PostgreSQL 16 container on a random loopback port with verified TLS. It forces a rollback under a granted permit, removes the source rows, restarts the worker and verifies one receipt and one progress marker for all 1,001 rows. Both fault suites use the scheduler's development ledger and loopback tokens for control and registry traffic. Verify the production mTLS identities, service account and database permissions separately before enabling schedules.

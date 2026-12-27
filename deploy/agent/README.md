@@ -16,14 +16,14 @@ The examples use illustrative IDs, an example HTTPS origin and binding revision 
 
 ### Linux x86-64
 
-Use a distribution compatible with the built binaries. The runner needs Linux 5.13 or newer with Landlock ABI 1 or higher enabled in the active LSM list, seccomp BPF, `PR_SET_NO_NEW_PRIVS`, and `close_range(CLOSE_RANGE_CLOEXEC)`. A missing restriction fails the launch. No privileged container, kernel capabilities or relaxed seccomp profile is needed on a host that allows these operations. Service installation also needs systemd and `useradd`.
+Use a distribution compatible with the built binaries. The runner needs Linux 5.13 or newer with Landlock ABI 1 or higher enabled in the active LSM list, seccomp BPF, `PR_SET_NO_NEW_PRIVS`, and `close_range(CLOSE_RANGE_CLOEXEC)`. A missing restriction fails the launch. No privileged container, kernel capabilities or relaxed seccomp profile is needed on a host that allows these operations. Service installation also needs systemd, `systemd-analyze` and `useradd`. `--private-registry-url` is required; adding `--allow-db` also checks for the `PostgreSQL Unicode` ODBC driver and `odbcinst`.
 
 ```sh
 sh deploy/agent/install-linux.sh --check --private-registry-url https://registry.internal.example.com:9444 target/release linux01 https://control.example.com acme prod batch v1
 sudo sh deploy/agent/install-linux.sh --private-registry-url https://registry.internal.example.com:9444 target/release linux01 https://control.example.com acme prod batch v1
 ```
 
-The installer creates a dedicated `pipecraft-agent` account, installs binaries under `/opt/pipecraft-agent` and creates private state at `/var/lib/pipecraft-agent`. Configuration, trust, connections and input are read-only under systemd. The local registry cache must be writable. Give the worker read access only on the upstream registry. Keep `sealed/` and `output/` on one mount for atomic rename. Restart `pipecraft-agent.service` after replacing the read-only bind mount for `agent.json`.
+The installer creates a dedicated `pipecraft-agent` account, installs binaries under `/opt/pipecraft-agent`, validates the systemd unit with `systemd-analyze verify`, and creates private state at `/var/lib/pipecraft-agent`. The hardened `Type=notify` unit runs `pipecraft-agent service`, sets `PIPECRAFT_PRODUCTION=1` and `RAYON_NUM_THREADS=2`, applies strict sandboxing (`MemoryHigh=1536M`, `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`, `TasksMax=128`, `LimitNOFILE=1024`, `OOMPolicy=kill`), and reports `READY=1` only after `service-check` passes. Configuration, trust, connections and input are read-only under systemd. The local registry cache must be writable. Give the worker read access only on the upstream registry. Keep `sealed/` and `output/` on one mount for atomic rename. Restart `pipecraft-agent.service` after replacing the read-only bind mount for `agent.json`. For a database pool, supply `PGSSLROOTCERT` and database password variables privately to the service identity via a root-owned systemd drop-in or `EnvironmentFile` readable only by root.
 
 For a Docker Desktop check, copy the Linux pair to native container storage and keep state there. Windows bind mounts can give Landlock unstable inode identities and cause permission failures. This command tests the pair from the current directory without a network or an installed service.
 
@@ -54,7 +54,7 @@ $node = @{
 .\deploy\agent\install-windows.ps1 @node
 ```
 
-The installer registers `PipeCraftAgent` with the Service Control Manager under the virtual account `NT SERVICE\PipeCraftAgent`. Binaries live under `%ProgramFiles%\PipeCraftAgent` and private state under `%ProgramData%\PipeCraftAgent`. The account has read access to configuration and trust, modification rights on runtime directories, and full control under `work` so it can set the per-attempt ACLs and low integrity labels.
+The installer registers `PipeCraftAgent` with the Service Control Manager under the virtual account `NT SERVICE\PipeCraftAgent`, requires `-PrivateRegistryUrl` (and checks for the 64-bit PostgreSQL Unicode ODBC driver when `-AllowDb` is set), restricts service privileges to `SeChangeNotifyPrivilege`, scopes `PIPECRAFT_PRODUCTION=1` and `RAYON_NUM_THREADS=2` to the service's own `Environment` registry value, and accepts preshutdown notifications (`SERVICE_ACCEPT_PRESHUTDOWN`). At startup `pipecraft-agent service` verifies its own `NT SERVICE\PipeCraftAgent` SID, attaches a service-wide Job Object (2 GiB commit, 2 active processes covering the DB thread and nested CSV runner, 50% hard CPU cap), and runs `service-check` before reporting `SERVICE_RUNNING`. Binaries live under `%ProgramFiles%\PipeCraftAgent` and private state under `%ProgramData%\PipeCraftAgent`. The account has read access to configuration and trust, read/write access on `.agent.lock`, modification rights on runtime directories, and full control under `work` so it can set the per-attempt ACLs and low integrity labels. For a database pool, add `PGSSLROOTCERT` and database password variables to the service-scoped `Environment` value (never the machine environment).
 
 The preflight runs under the invoking account. Qualify the actual service identity with an approved synthetic job after starting the service. Its profile and local policy must permit creation and deletion of AppContainer profiles. Check the Windows System event log for service startup errors. Do not substitute an Administrator service account or disable isolation when troubleshooting.
 
@@ -63,7 +63,18 @@ The preflight runs under the invoking account. Qualify the actual service identi
 1. Register the node, its scope and the generated `volume.id` with the intended control deployment. Use an HTTPS origin without a path, query or embedded credentials.
 2. Place the control CA certificate in `trust/ca.pem`, and the node certificate chain and private key in `trust/client.pem`. Keep each file under 64 KiB. Restrict them to administrators and the service account. Use mode 0600 owned by `pipecraft-agent` on Linux. On Windows copy the files into the protected directory so they inherit its ACL.
 3. Place the two distinct raw Ed25519 public keys in `trust/release.pub` and `trust/approval.pub`. Keep both signing private keys off the worker. Include the registry CA in the trust bundle and enroll the worker certificate in the registry for the same scope and binding. Each new attempt retrieves its approved release by digest. Stage any local inputs before queuing work. Run staging commands on Linux as `pipecraft-agent` outside systemd so private files remain readable by the service.
-4. Enable the service, dispatch a signed test release and verify its output and receipt. A running service alone does not prove enrollment, mutual TLS or runner isolation.
+4. Run the offline preflight (`pipecraft-agent service-check --config /var/lib/pipecraft-agent/agent.json` on Linux or `pipecraft-agent.exe service-check --config C:\ProgramData\PipeCraftAgent\agent.json` on Windows) while the service is stopped. It validates provisioning, key separation, trust files, mTLS client construction, database profiles/CA (when `allow_db` is enabled) and the sandboxed runner without contacting any endpoint.
+5. Enable the service, dispatch a signed test release and verify its output and receipt. A running service alone does not prove enrollment, mutual TLS or runner isolation.
+
+To qualify an installed service across an operator-controlled restart or reboot (read-only checks of service account, process limits, config hash, pinned volume, invocation/boot boundary and immutable CSV receipt), run `deploy/agent/qualify-service.py`:
+
+```sh
+python3 deploy/agent/qualify-service.py capture --run-id orders-check --phase published --report before.json
+# Restart the service or reboot the host, then:
+python3 deploy/agent/qualify-service.py verify --after restart --report before.json
+```
+
+Use `--after reboot` after a host reboot. On a build host with Docker, run `python -B tools/agent-control/e2e_linux_service.py` to exercise `systemd-analyze verify`, `install-linux.sh --check --allow-db`, `service-check`, interrupted-grant `SIGKILL` recovery and clean `SIGTERM` restarts in an isolated `--network none` container.
 
 ```sh
 sudo systemctl enable --now pipecraft-agent.service

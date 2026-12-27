@@ -104,7 +104,7 @@ pub struct Design {
 
 impl Design {
     pub fn prepare(project_bytes: &[u8], job_id: &str) -> Result<Self, String> {
-        Self::prepare_mode(project_bytes, job_id, false)
+        Self::prepare_mode(project_bytes, job_id, None)
     }
 
     /// Development-only profile metadata can use the local worker's DB policy.
@@ -113,17 +113,24 @@ impl Design {
         job_id: &str,
         bundle: bool,
     ) -> Result<String, String> {
-        Ok(Self::prepare_mode(project_bytes, job_id, bundle)?.json)
+        Ok(Self::prepare_mode(project_bytes, job_id, Some(bundle))?.json)
     }
 
-    fn prepare_mode(project_bytes: &[u8], job_id: &str, bundle: bool) -> Result<Self, String> {
+    fn prepare_mode(project_bytes: &[u8], job_id: &str, local_bundle: Option<bool>) -> Result<Self, String> {
         validate_id(job_id, "job ID")?;
+        let bundle = local_bundle.unwrap_or(false);
         let (plan, mut project) = policy::prepare_with_mode(project_bytes, !bundle)?;
         // prepare() resolves referenced constants, discards the raw context and
         // upgrades legacy sequences to graphs. Re-key those graphs deterministically.
         project.name = job_id.into();
         let mut keys = HashMap::new();
         for (i, step) in project.steps.iter_mut().enumerate() {
+            if local_bundle.is_some()
+                && step.id == "dbOutput"
+                && step.values[2] == pipecraft_core::project::UPSERT_BY_KEY
+            {
+                return Err("Upsert by key requires a private PostgreSQL worker.".into());
+            }
             if step.values.iter().any(|v| private_setting(v)) {
                 return Err(format!(
                     "Step {} contains a path, URL or possible credential. Use a logical binding and remove sensitive literals.",

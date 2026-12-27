@@ -1166,6 +1166,10 @@ def resolve_effective_password(cfg, stored_password):
 
 
 def _read_config_from_db(db):
+    # Disregard external sinks and stored sink passwords from older backups.
+    # Production audit destinations are provisioned outside the web console.
+    if os.environ.get("PIPECRAFT_PRODUCTION") == "1":
+        return dict(DEFAULT_LOG_CONFIG), "", {"version": 0, "updated_by": "", "updated_at": 0}
     row = db.execute("SELECT version, value_json, updated_by, updated_at FROM system_settings WHERE setting_key=?", (SETTING_KEY,)).fetchone()
     sec = db.execute("SELECT secret_value FROM system_secrets WHERE secret_key=?", (SECRET_KEY,)).fetchone()
     stored_pw = sec["secret_value"] if sec and sec["secret_value"] else ""

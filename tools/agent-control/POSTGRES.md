@@ -16,19 +16,27 @@ Open [Control Center](https://localhost:8543) and sign in with the operator toke
 
 The example uses a dedicated internal ledger network and a non-superuser database owner. It uses plaintext PostgreSQL transport inside that network. Configure certificate-verified TLS when using a remote database. The separate [SQLite development profile](README.md) supports direct artifact transfer and test tokens.
 
-## Connect an existing PostgreSQL service
+## Connect a production PostgreSQL service
 
 Run the following commands from `tools/agent-control` using Python 3.10 or newer. The integration suite exercises PostgreSQL 16.
 
-1. Provision a dedicated database such as `pipecraft`. The service account needs `CONNECT`, permission to create the `pipecraft` schema during bootstrap and ownership of that schema for upgrades. Keep application writers separate from database administrators. Grant no other application access to the schema.
+1. Provision a dedicated database such as `pipecraft`. The service account needs `CONNECT`, permission to create the `pipecraft` schema during bootstrap and ownership of that schema for upgrades. Keep application writers separate from database administrators. Grant no other application access to the schema. Production rejects superusers and roles with database creation, role creation, replication or row security bypass. Review inherited privileges too.
 2. Install the pinned driver into the controller and console Python environments with `python -m pip install -r requirements-postgres.txt`.
 3. Give each service a private UTF-8 file containing a libpq connection string or PostgreSQL URI. Include a database name. Limit access with mode `0600` on Linux or the equivalent service ACL on Windows. The file can contain up to 16 KiB. For example, use a separate restricted libpq password file.
 
 ```text
-host=ledger.internal port=5432 dbname=pipecraft user=ledger_app sslmode=verify-full sslrootcert=/control/db-ca.pem passfile=/control/pgpass
+host=ledger-a.internal,ledger-b.internal port=5432 dbname=pipecraft user=ledger_app sslmode=verify-full sslrootcert=/control/db-ca.pem passfile=/control/pgpass
 ```
 
-4. Pass the **file name prefixed with @** to both programs, for example `--db "@/control/ledger.dsn"` or `--db "@C:\ProgramData\PipeCraft\ledger.dsn"`. Keep connection strings and passwords out of process arguments. Each transaction opens a fresh connection and reads the file again. A plain file name selects SQLite.
+4. Set `PIPECRAFT_PRODUCTION=1` and the same `PIPECRAFT_AUTHORITY_ID` for every API replica, CLI and console. Generate that ID **once per installation** with `python -c "import secrets; print(secrets.token_hex(16))"` and keep the 32 lowercase hexadecimal characters in deployment configuration separate from the database and its backups. The generation identifies the authority and grants no access by itself. Preserve it through ordinary restarts and lossless primary switches. Pass the **file name prefixed with @** to both programs, for example `--db "@/control/ledger.dsn"` or `--db "@C:\ProgramData\PipeCraft\ledger.dsn"`. Keep connection strings and passwords out of process arguments. Production rejects SQLite. Initialize a fresh ledger explicitly and check readiness.
+
+```text
+python control.py --db "@/control/ledger.dsn" init-ledger
+python control.py --db "@/control/ledger.dsn" ready
+```
+
+   Production enforces TCP, TLS 1.2 or later, hostname verification and an explicit trust root. Supply one or more PostgreSQL hosts whose names match the certificates. Each transaction opens a fresh connection, selects a writable server with `target_session_attrs=read-write`, verifies `pg_stat_ssl`, checks durability and validates the configured generation against the ledger. `ready` returns exit code 1 on failure or a dispatch hold. It never creates jobs or claims.
+
 5. Enroll a CI leaf certificate and a separate worker leaf certificate from a trusted CA. The following examples use the default scope `demo/qa/default` and binding `v1`. Set `--tenant`, `--environment` and `--pool` consistently for a different scope.
 
 ```text
@@ -37,13 +45,14 @@ python control.py --db "@/control/ledger.dsn" allow --agent worker-01 --client-c
 python control.py --db "@/control/ledger.dsn" agents
 ```
 
-The first enrollment or an explicit console `--init-db` initializes the schema in the existing database. Serving and polling require an existing authority. Missing secrets, unavailable servers and unknown schema versions fail closed.
+Only the pilot supports automatic bootstrap on first enrollment. Serving and polling require an existing authority. Missing secrets, unavailable servers and unknown schema versions fail closed.
 
-6. Start the services in separate processes. Bind each to an appropriate private interface, restrict operator access and use separate TLS keys. The example assumes the service can bind TCP 443. A TCP pass-through listener can also forward external 443 to a private unprivileged port while preserving the client certificate handshake. Restrict the operator token file to the console service.
+6. Create a named administrator using a new randomly generated password of 14 to 128 characters stored in a restricted file. Start the services in separate processes. Bind each to an appropriate private interface, restrict operator access and use separate TLS keys. The example assumes the service can bind TCP 443. A TCP pass-through listener can also forward external 443 to a private unprivileged port while preserving the client certificate handshake. The [production Compose deployment](../../compose.production.yaml) provides two API processes.
 
 ```text
+python control.py --db "@/control/ledger.dsn" create-user --username site-admin --role admin --password-file /secure/site-admin.password
 python control.py --db "@/control/ledger.dsn" serve --host 0.0.0.0 --port 443 --ca clients-ca.pem --cert control.pem --key control.key
-python control_center.py serve --db "@/control/ledger.dsn" --host 127.0.0.1 --port 8443 --cert console.pem --key console.key --admin-token-file operator.token
+python control_center.py serve --db "@/control/ledger.dsn" --host 127.0.0.1 --port 8443 --cert console.pem --key console.key
 ```
 
 Use the same lease duration and attempt limit in both processes. The console can advance due schedules and expire leases when serving dashboards. The API requires mTLS for workers and CI. The console has separate operator and user authentication. Give named users only the permissions they need. A console role controls operations across the ledger. Separate untrusted administrative domains into distinct deployments.
@@ -77,13 +86,53 @@ A pool has one runtime. Use a separate CI identity, pool and qualified workers f
 - Rotate a certificate by repeating `allow-ci` or `allow` for the same identity and scope. Run `revoke-ci` to block new registrations. Use `revoke-release --release-id orders-v1 --binding v1` in the release's scope to block claims and new permits for a registered digest.
 - An expired scheduled occurrence remains queued until approval is renewed. An existing commit permit survives cancellation, approval expiry and lost acknowledgements. Resolve uncertain commits against the assigned worker's journal and receipt before considering any replay.
 
-## Storage and recovery
+## Primary failover and maintenance
 
-The pilot uses one writer at a time. A database-scoped advisory lock serializes short state transitions across controller and console processes. The application samples PostgreSQL time after taking the lock. Claims, expiry retries, grants and audit events commit before the API returns. Worker execution runs outside the transaction. A unique schedule and due-time pair prevents duplicate occurrences. The original agent and volume remain pinned through retries.
+The ledger uses one writer at a time. A database-scoped advisory lock serializes short state transitions across controller and console processes. The application samples PostgreSQL time after taking the lock. Claims, expiry retries, grants and audit events commit before the API returns. Worker execution runs outside the transaction. A unique schedule and due-time pair prevents duplicate occurrences. The original agent and volume remain pinned through retries.
 
-Keep PostgreSQL durability enabled, back up the database and synchronize its clock. Protect backups and activity logs as sensitive operational data. On restore, stop dispatch, fence the previous authority and reconcile outstanding grants with every worker's journal and receipts before re-enabling scheduling.
+Require `fsync` and `full_page_writes`. The ledger forces `synchronous_commit=on`. To survive host loss without losing acknowledged grants, the database operator must also configure synchronous replication, quorum and fencing. Promote only an eligible, caught-up synchronous replica after the former primary is isolated from all writers. The generation check protects against a misdirected controller. It cannot prevent an isolated primary from accepting writes under its original configuration. Never route simultaneously to independent writable copies. If WAL continuity is uncertain, use the restore procedure below. Retry an uncertain submission with its original request ID. A worker checks its grant before repeating publication.
 
-PostgreSQL schema version 4 upgrades versions 1–3 in one transaction on first access, preserving existing identities, grants and history. Back up first and stop older controller and console processes before upgrading. The PostgreSQL and SQLite version numbers are independent. There is no automatic import of SQLite history. Avoid running identical schedules against two ledgers.
+For planned maintenance, drain workers and wait for active runs to finish. Run `hold-dispatch` through the CLI. The hold persists across restarts, blocks scheduler and console operations, fails readiness and prevents new permits. It cannot retract existing grants. A worker with a confirmed permit can still publish during the outage. `authority-status`, `agents`, `list`, `show`, `events`, `releases` and `schedules` remain available through the local CLI for inspection. With the same authoritative database intact, use `resume-dispatch --reconciled` after checking outstanding grants and all volumes.
+
+## Restore a backup without replaying delivered work
+
+1. Keep encrypted backups and continuous WAL archives outside the cluster. Back up private registry state, journals, receipts, output and any publication databases under separate access controls. Retain matching evidence throughout the replay window. Record the active generation and every worker volume in an independent deployment inventory. Rehearse recovery before cutover.
+2. Stop fleet dispatch and isolate both control services and workers, including automation that can restart them. Fence the old primary at the infrastructure level. Restore into an isolated database on a separate endpoint. Keep all API and console replicas disconnected. Use the newest consistent recovery point. Generate a **new** authority ID and give it first to the recovery CLI with the new DSN. Keep the previous ID for the next command.
+
+```text
+python control.py --db "@/control/ledger.dsn" fence-restore --previous-authority OLD_ID
+python control.py --db "@/control/ledger.dsn" authority-status
+```
+
+3. The command atomically rotates the generation, invalidates stored Studio user tokens and holds dispatch. Compare the listed volumes with the independent inventory. Include revoked and offline workers. Missing volumes, post-backup registrations or missing publication records require investigation before proceeding. Review login, certificate, release and schedule changes made after the backup. Rotate credentials as needed while the services remain isolated.
+4. On each stopped worker run the [private inventory verifier](reconcile_inventory.py) as the service identity. Give the command a new output file outside worker state. It requires exclusive access to the agent lock, checks identity, pending seals, receipts and delivered CSV bytes, and exports only the generation, volume, agent and fixed run metadata. Transfer the resulting reports through a trusted administrative channel. These reports are operator-provided evidence and do not authenticate their origin.
+
+```text
+python reconcile_inventory.py --root /var/lib/pipecraft-agent --authority-id NEW_ID --output /secure/worker-01.json
+```
+
+5. For a database worker also supply `--database-records /secure/destination.json`. A DBA must produce this JSON array privately from the destination. The query below covers one worker owning the destination. For shared destinations, reconcile the complete set, then partition by the assigned worker using the independent inventory. Investigate unassigned records. Keep this file off the control host.
+
+```sql
+SELECT COALESCE(json_agg(r), '[]'::json)
+FROM (
+    SELECT run_id, output_id, binding, release_sha256, output_sha256, row_count,
+           installation_id, snapshot_sha256, source_rows
+    FROM pipecraft.receipts FULL JOIN pipecraft.progress USING (run_id, output_id)
+    CROSS JOIN pipecraft.installation
+) AS r;
+```
+
+6. Confirm that each grant is consistent with the corresponding journal and destination, including the case where a backup predates a permit. Reconcile the registry, approval history and private bindings. Supply one report per pinned volume.
+
+```text
+python control.py --db "@/control/ledger.dsn" resume-dispatch --reconciled --inventory worker-01.json --inventory worker-02.json
+python control.py --db "@/control/ledger.dsn" ready
+```
+
+7. Missing evidence for a grant or completion, evidence for a run absent from the backup, inconsistent identities and stale reports block reopening. Recover a later WAL position or investigate the discrepancy with the data owner. Never remove evidence or issue a new run ID to force replay. After a successful check deploy the new ID to all services, ensure the old authority stays isolated, and restart the workers against the original control hostname. Review committing runs through acknowledgement.
+
+PostgreSQL schema version 5 upgrades versions 1–4 transactionally, preserving identities, grants and history. Back up first and stop older controller and console processes. Older databases lack a production generation. To adopt an existing pilot, first qualify its credentials, certificates, storage and private worker records. Then follow the isolated restore procedure with `--previous-authority unbound`. SQLite has separate history and no automatic import. Never run identical schedules against two ledgers.
 
 ## Verification
 
@@ -91,7 +140,7 @@ Install the driver, start Docker and run the disposable suite from this director
 
 ```powershell
 $env:PIPECRAFT_TEST_POSTGRES = "1"
-python -B -m unittest -v test_postgres_ledger
+python -B -m unittest -v test_postgres_ledger test_reconcile_inventory
 ```
 
-On Linux use `PIPECRAFT_TEST_POSTGRES=1 python3 -B -m unittest -v test_postgres_ledger`. The suite covers concurrent claims, permit and cancellation races, retry placement, catalog validation, upgrade rollback, user roles, telemetry, logging and console API requests.
+On Linux use `PIPECRAFT_TEST_POSTGRES=1 python3 -B -m unittest -v test_postgres_ledger test_reconcile_inventory`. Install OpenSSL for the disposable test certificates. The suite covers concurrent claims, permit and cancellation races, retry placement, catalog validation, upgrade rollback, user roles, telemetry, logging and console API requests. The recovery drill takes real PostgreSQL dumps before and after a grant and restores each to a new database. It uses synthetic worker reports and checks that a backup missing a known grant cannot reopen.
