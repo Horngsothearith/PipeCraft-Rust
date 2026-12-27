@@ -13,7 +13,8 @@
 Standalone 64-bit Windows Rust desktop studio (`PipeCraft-Rust.exe`), OS-confined Windows & Linux batch agents, dual-signed private artifact supply chain, and PostgreSQL 16 HA control plane.
 
 <p>
-  <strong>Website:</strong> <a href="https://pipecraft.run/">https://pipecraft.run/</a>
+  <strong>Website:</strong> <a href="https://pipecraft.run/">https://pipecraft.run/</a> ·
+  <strong>GitHub:</strong> <a href="https://github.com/hstpark/PipeCraft-Rust">hstpark/PipeCraft-Rust</a>
 </p>
 
 ![Rust Edition 2021](https://img.shields.io/badge/Rust-Edition_2021-2563EB?style=flat-square&labelColor=0F172A)
@@ -216,6 +217,13 @@ Embedded `Reference.tsv` indexes **571** component names across **19** families,
 | `compose*.yaml` | Topology definitions: [`compose.production.yaml`](compose.production.yaml), [`compose.registry.yaml`](compose.registry.yaml), [`compose.enterprise.yaml`](compose.enterprise.yaml), [`compose.yaml`](compose.yaml), and [`compose.agent.yaml`](compose.agent.yaml). |
 
 ## Build, Verification & Qualification
+
+Clone the repository and enter the project directory.
+
+```sh
+git clone https://github.com/hstpark/PipeCraft-Rust.git
+cd PipeCraft-Rust
+```
 
 **Prerequisites:** Rust toolchain (Edition 2021), Python 3.10+ (`python -m pip install -r tools/agent-control/requirements-postgres.txt` for PostgreSQL control-plane tooling), and Docker Engine 25+ / Compose 2.20.2+ (Linux x86-64 containers) for Compose stacks and containerized E2E suites.
 
