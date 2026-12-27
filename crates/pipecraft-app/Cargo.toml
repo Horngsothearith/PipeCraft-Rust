@@ -13,7 +13,7 @@ ahash = "0.8"
 eframe = { version = "0.30", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.30"
 egui_extras = "0.30"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 ring = "0.17.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

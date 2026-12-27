@@ -464,8 +464,12 @@ MIGRATE_V11_TO_V12 = (
 )
 
 
+def password_min_length():
+    return 14 if os.environ.get("PIPECRAFT_PRODUCTION") == "1" else 8
+
+
 def validate_password(password):
-    minimum = 14 if os.environ.get("PIPECRAFT_PRODUCTION") == "1" else 8
+    minimum = password_min_length()
     check(isinstance(password, str) and minimum <= len(password) <= 128 and "\0" not in password,
           "invalid_password")
     return password

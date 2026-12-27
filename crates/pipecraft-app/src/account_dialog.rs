@@ -59,6 +59,7 @@ pub struct AccountDialogEvent {
     pub applied_sync: Option<ApplyReport>,
     pub returned_to_login: bool,
     pub toggle_theme: bool,
+    pub open_update_dialog: bool,
 }
 
 pub struct AccountDialogState {
@@ -672,6 +673,7 @@ impl AccountDialogState {
         &mut self,
         ctx: &egui::Context,
         workspace: &Arc<Workspace>,
+        available_update: Option<&str>,
         pal: &Palette,
     ) -> AccountDialogEvent {
         let mut evt = self.drain_messages(workspace);
@@ -718,6 +720,28 @@ impl AccountDialogState {
                         {
                             evt.toggle_theme = true;
                         }
+                        if let Some(ver) = available_update {
+                            let label = format!("↑ Update v{ver}");
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .color(pal.sky_text)
+                                            .size(12.5)
+                                            .strong(),
+                                    )
+                                    .fill(pal.sky)
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .on_hover_text(format!(
+                                    "PipeCraft Studio v{ver} is available · Click to view release notes and update"
+                                ))
+                                .clicked()
+                            {
+                                evt.open_update_dialog = true;
+                            }
+                        }
                     });
                 });
             });
@@ -746,6 +770,15 @@ impl AccountDialogState {
                     .on_hover_text(&ws_path);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ver_lbl = format!("v{}", crate::updater::CURRENT_VERSION);
+                        if ui
+                            .add(pal.ghost_button(&ver_lbl, pal.muted))
+                            .on_hover_text("Check for PipeCraft Studio updates")
+                            .clicked()
+                        {
+                            evt.open_update_dialog = true;
+                        }
+                        ui.separator();
                         ui.label(
                             RichText::new(
                                 "Sign in to sync with Control Center, or use Guest mode locally without a server",
@@ -1385,7 +1418,7 @@ impl AccountDialogState {
                             !working,
                             egui::TextEdit::singleline(&mut self.settings.compose_file)
                                 .desired_width(field_w)
-                                .hint_text("Auto-detected"),
+                                .hint_text("Auto-detected from workspace or local Docker"),
                         );
                         ui.end_row();
                     });
@@ -1702,7 +1735,7 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = ctx.run(input, |ctx| {
-                    let _ = dlg.show_login_gate(ctx, &ws, &pal);
+                    let _ = dlg.show_login_gate(ctx, &ws, None, &pal);
                 });
             }
         }

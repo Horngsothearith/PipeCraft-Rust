@@ -5,6 +5,7 @@
     authenticated: false,
     csrf: null,
     allowDevTokens: false,
+    passwordMinLength: 8,
     user: null,
     view: "overview",
     overview: null,
@@ -43,7 +44,21 @@
     editingRoleId: null,
     editingContextName: null,
     editingConnName: null,
+    updateSummary: null,
+    updateDetail: null,
+    updateChecking: false,
     timer: null,
+  };
+
+  const DISMISSED_UPDATE_KEY = "pipecraft_dismissed_update_v1";
+
+  const UPDATE_ASSET_LABELS = {
+    studio_windows: "PipeCraft Studio Installer (Windows x64)",
+    agent_windows: "Windows Agent Bundle",
+    agent_linux: "Linux x86-64 Agent Bundle",
+    agent_docker: "Docker Compose Bundle",
+    checksums: "SHA-256 Checksums",
+    other: "Release Asset",
   };
 
   const PERM_LABELS = {
@@ -296,6 +311,422 @@
     return val.length > len ? `${val.slice(0, len)}…` : val;
   }
 
+  function cleanVersion(ver) {
+    return typeof ver === "string" ? ver.trim().replace(/^v/i, "") : "";
+  }
+
+  function isSafeExternalUrl(url) {
+    if (!url || typeof url !== "string") return false;
+    try {
+      const parsed = new URL(url);
+      if (parsed.username || parsed.password) return false;
+      if (parsed.protocol === "https:") return true;
+      if (parsed.protocol === "http:") {
+        return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function getDismissedUpdateVersion() {
+    try {
+      return localStorage.getItem(DISMISSED_UPDATE_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function setDismissedUpdateVersion(ver) {
+    try {
+      localStorage.setItem(DISMISSED_UPDATE_KEY, ver);
+    } catch {
+      // Ignore storage errors (e.g. private browsing restrictions).
+    }
+  }
+
+  function fmtTimestamp(value) {
+    if (value === null || value === undefined || value === "") return "—";
+    if (typeof value === "number" && Number.isFinite(value)) return fmtTime(value);
+    if (typeof value === "string") {
+      const ms = Date.parse(value);
+      if (!Number.isNaN(ms)) return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + "Z";
+      return value.slice(0, 32);
+    }
+    return "—";
+  }
+
+  async function copyText(value, successMessage, fallbackLabel = "value") {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(successMessage, "success");
+    } catch {
+      toast(`Copy ${fallbackLabel} manually: ${value}`, "error");
+    }
+  }
+
+  function summaryFromUpdateDetail(detail) {
+    if (!detail) return null;
+    const rel = detail.release || null;
+    return {
+      current_version: detail.current_version ?? null,
+      latest_version: detail.latest_version ?? rel?.version ?? null,
+      update_available: Boolean(detail.update_available),
+      status: detail.status ?? null,
+      checked_at: detail.checked_at ?? null,
+      release_tag: rel?.tag_name ?? detail.release_tag ?? null,
+      release_name: rel?.name ?? detail.release_name ?? null,
+      release_url: rel?.html_url ?? detail.release_url ?? null,
+      published_at: rel?.published_at ?? detail.published_at ?? null,
+      enabled: detail.enabled !== false,
+    };
+  }
+
+  function synthesizeUpdateDetail(summary) {
+    if (!summary) return {};
+    return {
+      current_version: summary.current_version ?? null,
+      latest_version: summary.latest_version ?? null,
+      update_available: Boolean(summary.update_available),
+      status: summary.status ?? null,
+      checked_at: summary.checked_at ?? null,
+      next_check_at: null,
+      enabled: summary.enabled !== false,
+      error: null,
+      source: null,
+      release: summary.release_tag || summary.release_url || summary.release_name
+        ? {
+            tag_name: summary.release_tag || "",
+            version: summary.latest_version || "",
+            name: summary.release_name || "",
+            notes: "",
+            html_url: summary.release_url || "",
+            published_at: summary.published_at ?? null,
+            assets: [],
+          }
+        : null,
+    };
+  }
+
+  function renderUpdateNotification(summary) {
+    state.updateSummary = summary || null;
+    const cur = cleanVersion(summary?.current_version);
+    const latest = cleanVersion(summary?.latest_version);
+    const available = Boolean(summary?.update_available === true && latest);
+
+    const verBtn = $("meta-version");
+    verBtn.textContent = cur ? `v${cur}` : "–";
+    verBtn.classList.toggle("has-update", available);
+    verBtn.title = available ? `PipeCraft v${latest} is available — view updates` : "Check for software updates";
+    verBtn.setAttribute(
+      "aria-label",
+      cur
+        ? available
+          ? `Version v${cur}, PipeCraft v${latest} available. Check software updates`
+          : `Version v${cur}. Check for software updates`
+        : "Check for software updates"
+    );
+
+    const pill = $("update-pill");
+    pill.classList.toggle("hidden", !available);
+    if (available) {
+      $("update-pill-text").textContent = `New v${latest}`;
+      pill.setAttribute("aria-label", `PipeCraft v${latest} available. View update details`);
+    }
+
+    const banner = $("update-banner");
+    const dismissed = cleanVersion(getDismissedUpdateVersion());
+    const showBanner = available && dismissed !== latest;
+    banner.classList.toggle("hidden", !showBanner);
+    const link = $("update-banner-link");
+    if (showBanner) {
+      $("update-banner-title").textContent = `PipeCraft v${latest} is available`;
+      const parts = [];
+      if (cur) parts.push(`Running v${cur}`);
+      if (summary?.published_at !== null && summary?.published_at !== undefined && summary?.published_at !== "") {
+        parts.push(`Published ${fmtTimestamp(summary.published_at)}`);
+      }
+      $("update-banner-meta").textContent = parts.join(" · ");
+      if (isSafeExternalUrl(summary?.release_url)) {
+        link.href = summary.release_url;
+        link.classList.remove("hidden");
+      } else {
+        link.removeAttribute("href");
+        link.classList.add("hidden");
+      }
+    } else {
+      link.removeAttribute("href");
+      link.classList.add("hidden");
+    }
+  }
+
+  function renderMarkdownLines(text) {
+    if (typeof text !== "string" || !text.trim()) return [];
+    const nodes = [];
+    let list = null;
+    const flushList = () => {
+      if (list) {
+        nodes.push(list);
+        list = null;
+      }
+    };
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) {
+        flushList();
+        continue;
+      }
+      const heading = line.match(/^#{1,3}\s+(.*)$/);
+      if (heading) {
+        flushList();
+        nodes.push(el("h4", { text: heading[1] }));
+        continue;
+      }
+      const bullet = line.match(/^[-*]\s+(.*)$/);
+      if (bullet) {
+        if (!list) list = el("ul");
+        list.append(el("li", { text: bullet[1] }));
+        continue;
+      }
+      flushList();
+      nodes.push(el("p", { text: line }));
+    }
+    flushList();
+    return nodes;
+  }
+
+  function updateStatusMeta(detail) {
+    if (state.updateChecking) return ["Checking…", "pill-running"];
+    if (!detail || typeof detail !== "object") return ["Not checked yet", "pill-neutral"];
+    if (detail.enabled === false || detail.status === "disabled") return ["Disabled", "pill-neutral"];
+    if (detail.error || detail.status === "error") return ["Check failed", "pill-failed"];
+    if (detail.update_available === true && cleanVersion(detail.latest_version || detail.release?.version)) {
+      return ["Update available", "pill-running"];
+    }
+    if (detail.status === "up_to_date" || (cleanVersion(detail.current_version) && cleanVersion(detail.latest_version) && detail.update_available === false)) {
+      return ["Up to date", "pill-enabled"];
+    }
+    if (!detail.checked_at || detail.status === "unknown" || detail.status === "never") {
+      return ["Not checked yet", "pill-neutral"];
+    }
+    return [String(detail.status).replaceAll("_", " "), "pill-neutral"];
+  }
+
+  function renderUpdateModal(detail) {
+    const data = detail && typeof detail === "object" ? detail : {};
+    const rel = data.release || null;
+    const cur = cleanVersion(data.current_version);
+    const latest = cleanVersion(data.latest_version || rel?.version || rel?.tag_name);
+    const available = Boolean(data.update_available === true && latest);
+    const [statusLabel, statusClass] = updateStatusMeta(data);
+
+    const checkedParts = [];
+    if (data.checked_at) checkedParts.push(`Checked ${fmtTimestamp(data.checked_at)}`);
+    if (data.next_check_at) checkedParts.push(`Next check ${fmtTimestamp(data.next_check_at)}`);
+
+    $("update-modal-status").replaceChildren(
+      el("div", { class: "update-status-row" },
+        el("span", { class: `pill ${statusClass}`, text: statusLabel }),
+        checkedParts.length ? el("span", { class: "update-checked-meta mono", text: checkedParts.join(" · ") }) : null
+      ),
+      el("div", { class: "update-versions-grid" },
+        el("div", { class: "update-version-card" },
+          el("div", { class: "update-version-label", text: "Current version" }),
+          el("div", { class: "update-version-value mono", text: cur ? `v${cur}` : "—" }),
+          el("div", { class: "update-version-sub", text: "Installed Control Center" })
+        ),
+        el("div", { class: `update-version-card${available ? " has-update" : ""}` },
+          el("div", { class: "update-version-label", text: "Latest release" }),
+          el("div", { class: "update-version-value mono", text: latest ? `v${latest}` : "—" }),
+          el("div", {
+            class: "update-version-sub",
+            text: rel?.published_at
+              ? `Published ${fmtTimestamp(rel.published_at)}`
+              : rel?.name || rel?.tag_name || (data.enabled === false ? "Update checks disabled" : "No release metadata yet"),
+          })
+        )
+      )
+    );
+
+    const errBox = $("update-modal-error");
+    if (data.error) {
+      errBox.textContent = String(data.error);
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    const notesSection = $("update-modal-notes-section");
+    const notesBox = $("update-modal-notes");
+    if (rel) {
+      const noteNodes = renderMarkdownLines(rel.notes || "");
+      notesBox.replaceChildren(
+        ...(noteNodes.length ? noteNodes : [el("p", { class: "update-notes-empty", text: "No release notes provided for this release." })])
+      );
+      notesSection.classList.remove("hidden");
+    } else {
+      notesBox.replaceChildren();
+      notesSection.classList.add("hidden");
+    }
+
+    const assetsSection = $("update-modal-assets-section");
+    const assetsBox = $("update-modal-assets");
+    const assets = Array.isArray(rel?.assets) ? rel.assets : [];
+    if (assets.length > 0) {
+      assetsBox.replaceChildren(...assets.map((asset) => {
+        const catLabel = UPDATE_ASSET_LABELS[asset.category] || UPDATE_ASSET_LABELS.other;
+        const sizeText = typeof asset.size === "number" && Number.isFinite(asset.size) && asset.size >= 0
+          ? fmtBytes(asset.size)
+          : "";
+        const sha = typeof asset.sha256 === "string" ? asset.sha256.trim() : "";
+        const metaParts = [];
+        if (sizeText) metaParts.push(sizeText);
+        if (sha) metaParts.push(`SHA-256 ${shortHex(sha, 12)}`);
+        const safeUrl = isSafeExternalUrl(asset.download_url);
+        return el("div", { class: "update-asset-row" },
+          el("div", { class: "update-asset-info" },
+            el("div", { class: "update-asset-head" },
+              el("span", { class: "update-asset-cat", text: catLabel }),
+              el("span", { class: "update-asset-name mono", text: asset.name || "asset" })
+            ),
+            metaParts.length ? el("div", { class: "update-asset-meta mono", text: metaParts.join(" · ") }) : null
+          ),
+          el("div", { class: "update-asset-actions" },
+            sha ? el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-xs",
+              title: `Copy SHA-256: ${sha}`,
+              "aria-label": `Copy SHA-256 for ${asset.name || "asset"}`,
+              onclick: () => copyText(sha, "SHA-256 copied", "SHA-256"),
+            }, icon("copy", 14), "SHA-256") : null,
+            safeUrl ? el("a", {
+              class: "btn btn-secondary btn-xs",
+              href: asset.download_url,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              "aria-label": `Download ${asset.name || "asset"}`,
+            }, icon("download", 14), "Download") : null
+          )
+        );
+      }));
+      assetsSection.classList.remove("hidden");
+    } else if (rel) {
+      assetsBox.replaceChildren(el("p", { class: "update-notes-empty", text: "No downloadable assets listed for this release." }));
+      assetsSection.classList.remove("hidden");
+    } else {
+      assetsBox.replaceChildren();
+      assetsSection.classList.add("hidden");
+    }
+
+    const cmds = [
+      ["Docker Compose", "docker compose pull && docker compose up -d"],
+      ["Windows Agent (PowerShell)", ".\\deploy\\install-windows.ps1 -Binaries .\\bin -Agent <agent-id> -Endpoint <control-url> -Tenant <tenant> -Environment <env> -Pool <pool> -Binding <binding>"],
+      ["Linux Agent", "sudo sh deploy/install-linux.sh ./bin <agent-id> <control-url> <tenant> <env> <pool> <binding>"],
+    ];
+    $("update-modal-upgrade").replaceChildren(...cmds.map(([label, cmd]) =>
+      el("div", { class: "update-cmd-row" },
+        el("div", { class: "update-cmd-head" },
+          el("span", { text: label }),
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-xs",
+            "aria-label": `Copy ${label} upgrade command`,
+            onclick: () => copyText(cmd, `${label} command copied`, "command"),
+          }, icon("copy", 14), "Copy")
+        ),
+        el("pre", { class: "update-cmd-pre mono", text: cmd })
+      )
+    ));
+
+    const releaseLink = $("update-modal-release-link");
+    const releaseUrl = rel?.html_url || data.release_url || "";
+    if (isSafeExternalUrl(releaseUrl)) {
+      releaseLink.href = releaseUrl;
+      releaseLink.classList.remove("hidden");
+    } else {
+      releaseLink.removeAttribute("href");
+      releaseLink.classList.add("hidden");
+    }
+
+    const checkBtn = $("update-check-now-btn");
+    checkBtn.disabled = state.updateChecking;
+    if (state.updateChecking) {
+      checkBtn.setAttribute("aria-busy", "true");
+      checkBtn.textContent = "Checking…";
+    } else {
+      checkBtn.removeAttribute("aria-busy");
+      checkBtn.textContent = "Check now";
+    }
+  }
+
+  async function openUpdateModal() {
+    closeModals();
+    renderUpdateModal(state.updateDetail || synthesizeUpdateDetail(state.updateSummary));
+    showOperationDialog($("modal-update"), $("update-check-now-btn"));
+    const generation = dialogGeneration;
+    const session = state.csrf;
+    try {
+      const data = await api("/api/updates");
+      if (generation !== dialogGeneration || !state.authenticated || session !== state.csrf) return;
+      state.updateDetail = data;
+      renderUpdateNotification(summaryFromUpdateDetail(data));
+      renderUpdateModal(data);
+    } catch (err) {
+      if (generation !== dialogGeneration || !state.authenticated || session !== state.csrf) return;
+      const errBox = $("update-modal-error");
+      errBox.textContent = `Could not load update details: ${err.message}`;
+      errBox.classList.remove("hidden");
+    }
+  }
+
+  async function checkUpdatesNow() {
+    if (state.updateChecking || !state.authenticated) return;
+    state.updateChecking = true;
+    const session = state.csrf;
+    const generation = dialogGeneration;
+    renderUpdateModal(state.updateDetail || synthesizeUpdateDetail(state.updateSummary));
+    try {
+      const data = await api("/api/updates/check", { method: "POST", body: {} });
+      if (!state.authenticated || session !== state.csrf) return;
+      state.updateChecking = false;
+      state.updateDetail = data;
+      renderUpdateNotification(summaryFromUpdateDetail(data));
+      if (generation === dialogGeneration && $("modal-update").open) {
+        renderUpdateModal(data);
+      }
+      const latest = cleanVersion(data.latest_version);
+      const cur = cleanVersion(data.current_version);
+      if (data.enabled === false || data.status === "disabled") {
+        toast("Update checks are disabled", "info");
+      } else if (data.error) {
+        toast(`Update check failed: ${data.error}`, "error");
+      } else if (data.update_available && latest) {
+        toast(`PipeCraft v${latest} is available`, "info");
+      } else if (cur) {
+        toast(`PipeCraft is up to date (v${cur})`, "success");
+      } else {
+        toast("PipeCraft is up to date", "success");
+      }
+    } catch (err) {
+      if (!state.authenticated || session !== state.csrf) return;
+      state.updateChecking = false;
+      const msg = err.detail ? `${err.message}: ${err.detail}` : err.message;
+      if (generation === dialogGeneration && $("modal-update").open) {
+        const base = state.updateDetail || synthesizeUpdateDetail(state.updateSummary);
+        renderUpdateModal({ ...base, error: `Update check failed: ${msg}` });
+      }
+      toast(`Update check failed: ${msg}`, "error");
+    } finally {
+      state.updateChecking = false;
+      const checkBtn = $("update-check-now-btn");
+      checkBtn.disabled = false;
+      checkBtn.removeAttribute("aria-busy");
+      checkBtn.textContent = "Check now";
+    }
+  }
+
   function copyChip(value, displayLen = 12) {
     if (!value) return el("span", { text: "—" });
     return el("span", { class: "digest mono" }, shortHex(value, displayLen),
@@ -448,6 +879,13 @@
     state.logs = [];
     state.logsMeta = null;
     state.eventsTab = "audit";
+    state.updateSummary = null;
+    state.updateDetail = null;
+    state.updateChecking = false;
+    renderUpdateNotification(null);
+    $("update-check-now-btn").disabled = false;
+    $("update-check-now-btn").removeAttribute("aria-busy");
+    $("update-check-now-btn").textContent = "Check now";
     $("log-password").value = "";
     $("log-status-banner").classList.add("hidden");
     $("refresh-btn").removeAttribute("aria-busy");
@@ -508,10 +946,41 @@
     document.title = "PipeCraft Control Center";
   }
 
+  function syncPasswordPolicy(minLength) {
+    const parsed = Number.isInteger(minLength) && minLength >= 1 && minLength <= 128
+      ? minLength
+      : (state.namedOnly ? 14 : 8);
+    state.passwordMinLength = parsed;
+    const hint = `At least ${parsed} characters`;
+    for (const id of ["usr-password", "pw-new", "pw-confirm"]) {
+      const input = $(id);
+      if (!input) continue;
+      input.minLength = parsed;
+      input.setAttribute("minlength", String(parsed));
+    }
+    const usrPw = $("usr-password");
+    if (usrPw) usrPw.placeholder = hint;
+    const pwNew = $("pw-new");
+    if (pwNew) pwNew.placeholder = hint;
+    const usrHelp = $("usr-password-help");
+    if (usrHelp) {
+      usrHelp.textContent = parsed > 8
+        ? `Production mode requires ${parsed}–128 characters. Stored hashed with PBKDF2-SHA256. Never returned by the API.`
+        : `Use ${parsed}–128 characters. Stored hashed with PBKDF2-SHA256. Never returned by the API.`;
+    }
+    const pwHelp = $("pw-new-help");
+    if (pwHelp) {
+      pwHelp.textContent = parsed > 8
+        ? `Production mode requires ${parsed}–128 characters.`
+        : `Use ${parsed}–128 characters.`;
+    }
+  }
+
   function setSignedIn(session) {
     state.authenticated = true;
     state.csrf = session.csrf_token;
     state.allowDevTokens = Boolean(session.allow_dev_tokens);
+    if (session.password_min_length !== undefined) syncPasswordPolicy(session.password_min_length);
     state.user = session.user || {
       kind: "operator",
       username: "operator",
@@ -637,6 +1106,7 @@
       if (view === "users") {
         state.users = list.users;
         state.roles = list.roles;
+        if (list.password_min_length !== undefined) syncPasswordPolicy(list.password_min_length);
         if (Array.isArray(list.permissions)) state.allPermissions = list.permissions;
       }
       if (view === "config") {
@@ -654,6 +1124,7 @@
 
       $("meta-lease").textContent = `${ov.lease_seconds}s`;
       $("meta-policy").textContent = ov.max_attempts;
+      if (ov.updates !== undefined) renderUpdateNotification(ov.updates);
       for (const key of ["jobs", "artifacts", "runs", "agents", "schedules", "users"]) {
         const count = summary[`${key}_total`] ?? 0;
         const badge = $(`nav-${key}-badge`);
@@ -2331,6 +2802,7 @@
     closeModals();
     populateRoleSelectors();
     $("user-form").reset();
+    syncPasswordPolicy(state.passwordMinLength);
     state.editingUsername = existing ? existing.username : null;
     $("user-modal-title").textContent = existing ? `Edit user: ${existing.username}` : "Create user";
     $("user-modal-hint").textContent = existing
@@ -2384,6 +2856,7 @@
   function openUserPasswordModal(user) {
     closeModals();
     $("user-password-form").reset();
+    syncPasswordPolicy(state.passwordMinLength);
     $("pw-username").value = user.username;
     for (const id of ["pw-new", "pw-confirm"]) {
       $(id).disabled = false;
@@ -2758,14 +3231,23 @@
     const value = field.value.trim();
     if (field.validity.badInput) return "Enter a whole number.";
     if (field.required && !value) return "This field is required.";
+    if (field.id === "usr-password" || field.id === "pw-new") {
+      const minLen = state.passwordMinLength;
+      if (field.value.length < minLen || field.value.length > 128) {
+        return `Password must be between ${minLen} and 128 characters.`;
+      }
+      if (field.value.includes("\0")) {
+        return "Password cannot contain null characters.";
+      }
+    }
     if (field.id === "ag-id" && !field.readOnly && state.agents.some(item => item.agent === value)) {
       return "This agent ID is already enrolled. Use Rotate or Re-enable on the Agents page to change credentials.";
     }
     if (field.id === "usr-username" && value === "operator") {
       return "The username “operator” is reserved.";
     }
-    if (field.id === "pw-confirm" && value !== $("pw-new").value) {
-      return "Passwords do not match.";
+    if (field.id === "pw-confirm") {
+      return field.value !== $("pw-new").value ? "Passwords do not match." : "";
     }
     if (field.id === "enq-run-id" && value.startsWith("sched_")) return "The sched_ prefix is reserved for schedules.";
     if (field.hasAttribute("data-identifier")) return identifierProblem(value);
@@ -2833,6 +3315,9 @@
         if (state.authenticated && session === state.csrf) toast(err.message, "error");
         return;
       }
+      if (err.message === "invalid_password" && Number.isInteger(err.payload?.password_min_length)) {
+        syncPasswordPolicy(err.payload.password_min_length);
+      }
       const summary = form.querySelector(".inline-error");
       summary.textContent = {
         run_id_conflict: "This run ID already exists with different settings. Enter a new run ID.",
@@ -2851,7 +3336,7 @@
         system_role_immutable: "Built-in roles cannot be edited or deleted.",
         role_in_use: "Reassign users before deleting this role.",
         cannot_modify_self: "You cannot delete, disable, or remove user-management access from your own account.",
-        invalid_password: "Password must be between 8 and 128 characters.",
+        invalid_password: `Password must be between ${state.passwordMinLength} and 128 characters.`,
         config_version_conflict: "Shared config was updated by someone else. Click Reload and reapply your changes.",
         secrets_not_allowed: "Database passwords cannot be stored in synced configuration. Use password_env instead.",
         invalid_log_config: "Check the database logging fields (host, database, table name, port, and SQLite path).",
@@ -2876,7 +3361,7 @@
       });
       dialog.addEventListener("keydown", (event) => {
         if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
-        const controls = [...dialog.querySelectorAll("button,input,textarea,select,summary,[tabindex='0']")]
+        const controls = [...dialog.querySelectorAll("button,a[href],input,textarea,select,summary,[tabindex='0']")]
           .filter((node) => !node.disabled && node.getClientRects().length);
         const first = controls[0];
         const last = controls[controls.length - 1];
@@ -3016,6 +3501,15 @@
     $("quick-enqueue-btn").addEventListener("click", () => openModal("enqueue"));
     $("refresh-btn").addEventListener("click", () => refreshAll());
     $("retry-sync").addEventListener("click", () => refreshAll());
+    $("update-pill").addEventListener("click", openUpdateModal);
+    $("meta-version").addEventListener("click", openUpdateModal);
+    $("update-banner-open").addEventListener("click", openUpdateModal);
+    $("update-banner-dismiss").addEventListener("click", () => {
+      const latest = cleanVersion(state.updateSummary?.latest_version);
+      if (latest) setDismissedUpdateVersion(latest);
+      $("update-banner").classList.add("hidden");
+    });
+    $("update-check-now-btn").addEventListener("click", checkUpdatesNow);
     $("auto-refresh").addEventListener("change", () => {
       renderSyncStatus();
       if ($("auto-refresh").checked) refreshAll();
@@ -3548,6 +4042,7 @@
     try {
       const session = await api("/api/auth/session");
       state.namedOnly = session.named_accounts_only === true;
+      syncPasswordPolicy(session.password_min_length);
       if (state.namedOnly) {
         $("auth-tab-token").parentElement.classList.add("hidden");
         $("login-subtitle").textContent = "Sign in with your individual account.";

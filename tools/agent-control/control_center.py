@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 import control
 import log_store
+import update_check
 
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
@@ -267,9 +268,14 @@ class SessionStore:
 class ControlCenterService:
     """Read/write orchestration on top of control.Ledger."""
 
-    def __init__(self, ledger, *, allow_dev_tokens=False):
+    def __init__(self, ledger, *, allow_dev_tokens=False, update_checker=None):
         self.ledger = ledger
         self.allow_dev_tokens = allow_dev_tokens and not ledger.private_mode
+        self.update_checker = (
+            update_checker
+            if update_checker is not None
+            else update_check.UpdateChecker(enabled=False)
+        )
 
     def _open_readonly_or_tick(self):
         # Advance leases and due schedules so dashboard reads stay fresh even when
@@ -433,6 +439,7 @@ class ControlCenterService:
             "lease_seconds": self.ledger.lease,
             "max_attempts": self.ledger.attempts,
             "logging": self.ledger.log_sink.overview_summary(),
+            "updates": self.update_checker.summary(),
             "summary": {
                 "agents_total": len(agents),
                 "agents_enabled": sum(1 for a in agents if a["enabled"]),
@@ -462,6 +469,12 @@ class ControlCenterService:
             "schedules": schedules,
             "recent_events": events,
         }
+
+    def get_updates(self):
+        return self.update_checker.snapshot()
+
+    def check_updates(self):
+        return self.update_checker.check_now()
 
     def list_jobs(self):
         with self._open_readonly_or_tick() as (db, now):
@@ -1099,6 +1112,7 @@ class ControlCenterService:
             ]
             return {
                 "server_time": int(now),
+                "password_min_length": control.password_min_length(),
                 "permissions": list(control.ROLE_PERMISSIONS),
                 "users": users,
                 "roles": roles,
@@ -1873,6 +1887,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self.reply_json(200, {
                     "authenticated": False,
                     "allow_dev_tokens": svc.allow_dev_tokens,
+                    "password_min_length": control.password_min_length(),
                 })
             csrf, principal_key = entry
             principal = svc.resolve_principal(principal_key)
@@ -1881,11 +1896,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self.reply_json(200, {
                     "authenticated": False,
                     "allow_dev_tokens": svc.allow_dev_tokens,
+                    "password_min_length": control.password_min_length(),
                 })
             return self.reply_json(200, {
                 "authenticated": True,
                 "csrf_token": csrf,
                 "allow_dev_tokens": svc.allow_dev_tokens,
+                "password_min_length": control.password_min_length(),
                 "user": principal,
             })
 
@@ -1894,6 +1911,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return self.reply_json(200, {
                 "authenticated": True,
                 "allow_dev_tokens": svc.allow_dev_tokens,
+                "password_min_length": control.password_min_length(),
                 "user": principal,
             })
 
@@ -1926,6 +1944,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "csrf_token": csrf,
                     "allow_dev_tokens": svc.allow_dev_tokens,
+                    "password_min_length": control.password_min_length(),
                     "user": principal,
                 }
                 if access_token is not None:
@@ -1953,6 +1972,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "authenticated": True,
                 "csrf_token": csrf,
                 "allow_dev_tokens": svc.allow_dev_tokens,
+                "password_min_length": control.password_min_length(),
                 "user": principal,
             }
             if wants_token:
@@ -2035,6 +2055,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 ))
             if path == "/api/overview":
                 return self.reply_json(200, svc.overview())
+            if path == "/api/updates":
+                return self.reply_json(200, svc.get_updates())
             if path == "/api/authority":
                 return self.reply_json(200, svc.authority_status())
             if path == "/api/agents":
@@ -2136,6 +2158,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 res = svc.delete_user(uname, actor_username=principal["username"])
                 self.server.sessions.revoke_user(uname)
                 return self.reply_json(200, res)
+            if path == "/api/updates/check":
+                self._require_auth(require_csrf=True, permission="overview:read")
+                self._read_json()
+                audit = getattr(self, "_audit_ctx", None)
+                if audit is not None:
+                    audit["action"] = "update_check"
+                    audit["category"] = "system"
+                    audit["message"] = "Checked for PipeCraft software updates"
+                return self.reply_json(200, svc.check_updates())
             if path == "/api/agents/allow":
                 self._require_auth(require_csrf=True, permission="agents:write")
                 return self.reply_json(200, svc.allow_agent(self._read_json()))
@@ -2254,7 +2285,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._dispatch()
             except control.Error as exc:
                 self._audit_ctx["error_code"] = exc.code
-                self.reply_json(exc.status, {"error": exc.code})
+                payload = {"error": exc.code}
+                if exc.code == "invalid_password":
+                    payload["password_min_length"] = control.password_min_length()
+                self.reply_json(exc.status, payload)
             except (OSError, sqlite3.Error):
                 self._audit_ctx["error_code"] = "unavailable"
                 self.reply_json(503, {"error": "unavailable"})
@@ -2462,7 +2496,8 @@ def main():
                 ledger = control.Ledger(db_path, lease=60, attempts=3)
                 admin_token = secrets.token_hex(24)
                 seed_demo_data(ledger, secrets.token_hex(24).encode("ascii"))
-                service = ControlCenterService(ledger, allow_dev_tokens=True)
+                checker = update_check.UpdateChecker.from_env(start_background=True)
+                service = ControlCenterService(ledger, allow_dev_tokens=True, update_checker=checker)
                 sessions = SessionStore(hashlib.sha256(admin_token.encode("ascii")).hexdigest())
                 port = control.number(args.port, 1, 65535)
                 with ControlCenterServer(("127.0.0.1", port), service, sessions, tls=None) as server:
@@ -2488,7 +2523,8 @@ def main():
             control.check(args.host == "127.0.0.1", "admin_token_file_required")
             token = secrets.token_hex(24)
             generated = token
-        service = ControlCenterService(ledger, allow_dev_tokens=args.allow_dev_tokens)
+        checker = update_check.UpdateChecker.from_env(start_background=True)
+        service = ControlCenterService(ledger, allow_dev_tokens=args.allow_dev_tokens, update_checker=checker)
         sessions = SessionStore(None if production else hashlib.sha256(token.encode("ascii")).hexdigest())
         port = control.number(args.port, 1, 65535)
         with ControlCenterServer((args.host, port), service, sessions, tls=tls) as server:

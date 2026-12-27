@@ -42,7 +42,7 @@ def main():
         DOCKER / "enterprise_control.py", DOCKER / "enterprise_private.py",
         DOCKER / "Dockerfile.dockerignore", DOCKER / "worker.sh", DOCKER / "worker.yaml",
         DOCKER / "setup.py", CONTROL / "control.py", CONTROL / "control_center.py",
-        CONTROL / "log_store.py", CONTROL / "requirements-postgres.txt",
+        CONTROL / "log_store.py", CONTROL / "update_check.py", CONTROL / "requirements-postgres.txt",
         CONTROL / "postgres_ledger.py", CONTROL / "private_registry.py",
         CONTROL / "reconcile_inventory.py", CONTROL / "audit_legacy.py",
         CONTROL / "cutover_check.py", CONTROL / "backup_restore.py",

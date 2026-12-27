@@ -69,6 +69,7 @@
     <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></symbol>
     <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3" /><path d="M3 5v14a9 3 0 0 0 18 0V5" /><path d="M3 12a9 3 0 0 0 18 0" /></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="m16 12-4-4-4 4" /><path d="M12 16V8" /></symbol>
   </svg>
   <div id="starting" role="status">Connecting to PipeCraft…</div>
   <noscript>Enable JavaScript to use the PipeCraft Control Center.</noscript>
@@ -232,6 +233,7 @@
             <div><dt>Runtime</dt><dd>csv-v1</dd></div>
             <div><dt>Lease</dt><dd id="meta-lease">–</dd></div>
             <div><dt>Max attempts</dt><dd id="meta-policy">–</dd></div>
+            <div><dt>Version</dt><dd><button type="button" id="meta-version" class="meta-version-btn" title="Check for software updates">–</button></dd></div>
           </dl>
         </div>
         <div class="account">
@@ -251,6 +253,11 @@
           <span id="current-view">Overview</span>
         </div>
         <div class="sync-tools">
+          <button type="button" id="update-pill" class="update-pill hidden" aria-label="New PipeCraft version available">
+            <span class="update-pill-dot" aria-hidden="true"></span>
+            <svg class="icon" aria-hidden="true"><use href="#i-update"/></svg>
+            <span id="update-pill-text">Update available</span>
+          </button>
           <span id="last-sync" class="sync-label">Syncing…</span>
           <label class="live-control" id="live-control" title="Auto-refresh every 3 seconds">
             <input class="sr-only" type="checkbox" role="switch" id="auto-refresh" aria-label="Auto-refresh every 3 seconds" checked>
@@ -267,6 +274,18 @@
             <p id="view-subtitle" class="topbar-sub"></p>
           </div>
           <button id="quick-enqueue-btn" class="btn btn-primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Enqueue run</button>
+        </div>
+        <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+          <span class="update-banner-icon"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg></span>
+          <div class="update-banner-body">
+            <strong id="update-banner-title">A new PipeCraft version is available</strong>
+            <p id="update-banner-meta"></p>
+          </div>
+          <div class="update-banner-actions">
+            <button type="button" class="btn btn-primary btn-xs" id="update-banner-open">View update &amp; downloads</button>
+            <a id="update-banner-link" class="btn btn-secondary btn-xs hidden" target="_blank" rel="noopener noreferrer">Release page</a>
+            <button type="button" class="btn-icon" id="update-banner-dismiss" aria-label="Dismiss update notification" title="Dismiss for this version"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+          </div>
         </div>
         <div id="sync-error" role="alert" class="sync-error hidden"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span></span><button class="btn btn-secondary btn-xs" id="retry-sync">Retry</button></div>
         <div id="loading-view" role="status" class="loading-view hidden">Loading data…</div>
@@ -1413,8 +1432,8 @@
           </div>
           <div id="usr-password-group">
             <label class="field-label" for="usr-password">Initial password</label>
-            <input id="usr-password" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters" required>
-            <p class="field-help">Stored hashed with PBKDF2-SHA256. Never returned by the API.</p>
+            <input id="usr-password" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters" aria-describedby="usr-password-help" required>
+            <p id="usr-password-help" class="field-help">Use 8–128 characters. Stored hashed with PBKDF2-SHA256. Never returned by the API.</p>
           </div>
           <div class="form-grid form-grid-4">
             <div>
@@ -1466,11 +1485,12 @@
           </div>
           <div>
             <label class="field-label" for="pw-new">New password</label>
-            <input id="pw-new" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" required>
+            <input id="pw-new" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters" aria-describedby="pw-new-help" required>
+            <p id="pw-new-help" class="field-help">Use 8–128 characters.</p>
           </div>
           <div>
             <label class="field-label" for="pw-confirm">Confirm password</label>
-            <input id="pw-confirm" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" required>
+            <input id="pw-confirm" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="Re-enter password" required>
           </div>
         </div>
         <footer class="modal-actions">
@@ -1638,6 +1658,40 @@
       </header>
       <div class="modal-scroll" id="log-detail-body"></div>
       <footer class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-close-modal>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="modal-update" class="modal-backdrop hidden" aria-labelledby="update-modal-title" aria-describedby="update-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg></span>
+        <div>
+          <h2 id="update-modal-title">Software updates</h2>
+          <p id="update-modal-hint">Check for new PipeCraft Studio, Agent, and Control Center releases.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <div class="modal-scroll">
+        <div id="update-modal-status"></div>
+        <div id="update-modal-error" class="inline-error hidden" role="alert"></div>
+        <section id="update-modal-notes-section" class="update-section hidden">
+          <h3 class="update-section-title">Release notes</h3>
+          <div id="update-modal-notes" class="update-notes"></div>
+        </section>
+        <section id="update-modal-assets-section" class="update-section hidden">
+          <h3 class="update-section-title">Release downloads</h3>
+          <div id="update-modal-assets" class="update-asset-list"></div>
+        </section>
+        <section id="update-modal-upgrade-section" class="update-section">
+          <h3 class="update-section-title">Quick upgrade commands</h3>
+          <div id="update-modal-upgrade" class="update-cmd-list"></div>
+        </section>
+      </div>
+      <footer class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="update-check-now-btn">Check now</button>
+        <a id="update-modal-release-link" class="btn btn-primary hidden" target="_blank" rel="noopener noreferrer">Open GitHub release</a>
         <button type="button" class="btn btn-secondary" data-close-modal>Close</button>
       </footer>
     </div>
