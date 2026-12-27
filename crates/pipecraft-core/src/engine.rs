@@ -260,7 +260,10 @@ pub fn stage_database_project(
     project.validate()?;
     if project.version != 2
         || project.context.is_some()
-        || project.steps.iter().any(|s| matches!(s.id.as_str(), "dbConnection" | "dbRow"))
+        || project.steps.iter().any(|s| matches!(
+            s.id.as_str(), "dbConnection" | "dbRow" | "writeExcel" | "writeJson" | "writeXml"
+        ))
+        || project.steps.iter().any(|s| s.id == "write" && s.values[1] != "CSV")
         || project.steps.iter().filter(|s| s.id == "dbInput").count() != usize::from(input.is_some())
         || project.steps.iter().filter(|s| s.id == "dbOutput" || s.id == "write").count() != 1
     {

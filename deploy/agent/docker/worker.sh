@@ -31,8 +31,17 @@ if [ "${1:-}" = external ]; then
         fail 'Supply two distinct raw 32-byte signing public keys.'
 
     initialize() {
-        pipecraft-agent init --root "$1" --agent "$AGENT_ID" --endpoint "$ENDPOINT" \
+        set -- pipecraft-agent init --root "$1" --agent "$AGENT_ID" --endpoint "$ENDPOINT" \
             --tenant "$TENANT" --environment "$ENVIRONMENT" --pool "$POOL" --binding "$BINDING"
+        if [ -n "${PRIVATE_REGISTRY_URL:-}" ]; then
+            set -- "$@" --private-registry-url "$PRIVATE_REGISTRY_URL"
+        fi
+        case "${ALLOW_DB:-false}" in
+            true) set -- "$@" --allow-db ;;
+            false) ;;
+            *) fail 'PIPECRAFT_ALLOW_DB must be true or false.' ;;
+        esac
+        "$@"
     }
 
     if [ ! -e /state/agent.json ]; then

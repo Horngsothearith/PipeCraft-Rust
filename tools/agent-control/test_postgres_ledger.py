@@ -20,6 +20,7 @@ import unittest
 
 import control
 import control_center
+import postgres_ledger
 
 
 SCOPE = ("demo", "qa", "default")
@@ -139,6 +140,18 @@ class PostgresLedgerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stderr), {"error": "postgres_unavailable"})
         self.assertNotIn(self.secret.encode(), result.stderr + result.stdout)
+
+    def test_caught_sql_error_cannot_acknowledge_an_aborted_grant(self):
+        self.provision()
+        self.console.enqueue_run(dict(run_id="orders", digest=DIGEST))
+        self.post("node1", "/runs/claim")
+        with self.assertRaisesRegex(control.Error, "postgres_unavailable"):
+            with self.ledger.transaction() as (db, now):
+                db.execute("UPDATE runs SET state='committing', expires=NULL WHERE run_id='orders'")
+                with self.assertRaises(self.psycopg.IntegrityError):
+                    db.execute("UPDATE runs SET state='unknown' WHERE run_id='orders'")
+        self.assertEqual(self.console.get_run("orders")["run"]["state"], "running")
+        self.assertEqual(self.post("node1", "/runs/orders/permit", {"attempt": 1})["state"], "committing")
 
     def test_storage_guards_catalog_and_runtime_even_for_direct_sql(self):
         self.provision()
@@ -364,6 +377,154 @@ class PostgresLedgerTests(unittest.TestCase):
         self.assertEqual(overview["summary"]["runs_by_state"]["running"], 1)
         self.assertEqual(request("runs?state=running&limit=1")["runs"][0]["owner"], "node1")
         self.assertEqual(request("runs/r/cancel", {})["state"], "cancelled")
+        logs = request("logs?run_id=r&action=claimed")
+        self.assertEqual(logs["backend"], "postgresql")
+        self.assertEqual(logs["logs"][0]["action"], "claimed")
+        password = secrets.token_hex(16)
+        request("users", dict(username="reviewer", role_id="viewer", password=password))
+        request("auth/login", dict(username="reviewer", password=password))
+        self.assertEqual(request("auth/me")["user"]["role_id"], "viewer")
+        request("runs/enqueue", dict(run_id="blocked", digest=DIGEST), expected=403)
+        request("users", expected=403)
+        request("logging/config", expected=403)
+        self.assertNotIn(password, json.dumps(request("logs?limit=100")))
+        request("auth/login", dict(token=token))
         self.file.write_text("password=" + self.secret, encoding="utf-8")
         request("overview", expected=503)
         self.assertFalse((self.file.parent / "artifacts").exists())
+
+    def test_upgrade_original_v1_without_losing_a_grant(self):
+        # Build the pre-RBAC PostgreSQL layout without run diagnostics or
+        # telemetry, then seed an interrupted commit from the original ledger.
+        schema = control.SCHEMA.split("CREATE TABLE roles (")[0]
+        before_metrics = schema.split(",\n    cpu_pct_x10 ")[0]
+        schema = before_metrics + "\n);\nCREATE TABLE pools (" + schema.split("CREATE TABLE pools (")[1]
+        schema = schema.replace(", error_message TEXT", "")
+        with self.psycopg.connect(self.dsn) as conn:
+            conn.execute("CREATE SCHEMA pipecraft")
+            conn.execute("SET LOCAL search_path TO pipecraft, pg_temp")
+            for sql in postgres_ledger._schema(schema, control.PRIVATE_SCHEMA):
+                conn.execute(sql)
+            conn.execute("CREATE TABLE ledger_schema(version INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO ledger_schema VALUES (1)")
+            conn.execute("""INSERT INTO release_authorities (tenant,environment,pool,fingerprint,enabled,runtime)
+                            VALUES ('demo','qa','default',%s,1,'csv-v1')""", (control.fingerprint(CI),))
+            conn.execute("""INSERT INTO release_catalog
+                            (tenant,environment,pool,release_id,digest,binding,runtime,issued,expires,registered_at,enabled)
+                            VALUES ('demo','qa','default','orders',%s,'v1','csv-v1',1,1000,2,1)""", (DIGEST,))
+            conn.execute("""INSERT INTO agents
+                            (agent,tenant,environment,pool,auth,fingerprint,enabled,volume,os,arch,runtime,binding)
+                            VALUES ('node1','demo','qa','default','cert',%s,1,%s,'linux','x86_64','csv-v1','v1')""",
+                         (control.fingerprint(b"node1"), "1" * 32))
+            conn.execute("""INSERT INTO runs
+                            (run_id,tenant,environment,pool,digest,binding,os,due,state,attempt,owner,volume)
+                            VALUES ('orders','demo','qa','default',%s,'v1','any',3,'committing',1,'node1',%s)""",
+                         (DIGEST, "1" * 32))
+            conn.execute("INSERT INTO events(at,action,run_id,agent,attempt) VALUES (3,'committing','orders','node1',1)")
+
+        # Failing the first transaction must also roll back schema changes.
+        with self.assertRaisesRegex(control.Error, "abort_upgrade"):
+            with self.ledger.transaction() as (db, now):
+                self.assertTrue(db.execute("SELECT * FROM roles").fetchall())
+                raise control.Error(409, "abort_upgrade")
+        with self.psycopg.connect(self.dsn) as conn:
+            self.assertEqual(conn.execute("SELECT version FROM pipecraft.ledger_schema").fetchone(), (1,))
+            self.assertEqual(conn.execute("SELECT to_regclass('pipecraft.roles')").fetchone(), (None,))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda _: self.restart().tick(), range(3)))
+        with self.ledger.transaction() as (db, now):
+            self.assertEqual(db.execute("SELECT version FROM ledger_schema").fetchone()["version"],
+                             postgres_ledger.SCHEMA_VERSION)
+            self.assertIsNone(db.execute("SELECT error_message FROM runs").fetchone()["error_message"])
+        self.assertEqual(self.console.get_run("orders")["run"]["state"], "committing")
+        self.assertEqual(len(self.console.list_roles()["roles"]), len(control.DEFAULT_ROLES))
+        self.post("node1", "/runs/orders/finish", {"attempt": 1, "state": "done"})
+        self.assertEqual([r["action"] for r in self.console.get_run("orders")["events"]], ["done", "committing"])
+        self.assertEqual(self.console.list_logs(run_id="orders")["logs"][0]["action"], "done")
+        self.assertIsNone(self.post("node1", "/runs/claim", {"metrics": {"cpu_pct_x10": 123}}))
+        self.assertEqual(self.console.list_agents()["agents"][0]["metrics"]["cpu_pct"], 12.3)
+
+    def test_user_role_token_and_additive_migrations(self):
+        self.provision()
+        self.console.save_role({"role_id": "qa", "name": "QA", "permissions": ["overview:read"]})
+        password = secrets.token_hex(16)
+        self.console.create_user({"username": "alice", "role_id": "qa", "password": password})
+        _, token, expires = self.console.login_user("alice", password, issue_token=True)
+        self.assertEqual(expires, int(self.now) + control.USER_TOKEN_TTL_SECONDS)
+        for version in (2, 3):
+            with self.ledger.transaction() as (db, now):
+                db.execute("UPDATE roles SET permissions_json='[]' WHERE role_id='admin'")
+                db.execute("UPDATE ledger_schema SET version=?", (version,))
+            roles = {r["role_id"]: r for r in self.console.list_roles()["roles"]}
+            self.assertIn("logging:manage", roles["admin"]["permissions"])
+            self.assertEqual(roles["qa"]["permissions"], ["overview:read"])
+            self.assertEqual(roles["qa"]["user_count"], 1)
+            self.assertEqual(self.console.authenticate_user_token(token)["username"], "alice")
+        self.console.save_role({"role_id": "qa", "name": "QA", "permissions": ["overview:read", "runs:write"]})
+        self.assertIn("runs:write", self.console.authenticate_user_token(token)["permissions"])
+        self.console.set_user_password("alice", {"password": secrets.token_hex(16)})
+        self.assertIsNone(self.console.authenticate_user_token(token))
+        self.assertNotIn("password_hash", json.dumps(self.console.list_users()))
+        self.console.delete_user("alice")
+        self.console.delete_role("qa")
+        with self.ledger.transaction() as (db, now):
+            self.assertFalse(db.execute("SELECT 1 FROM user_tokens").fetchall())
+
+    def test_log_values_filters_and_metrics(self):
+        self.provision()
+        self.console.enqueue_run(dict(run_id="orders", digest=DIGEST))
+        self.post("node1", "/runs/claim", {"metrics": {"cpu_pct_x10": 456, "ram_used_mb": 512,
+                                                      "ram_total_mb": 1024, "cpu_cores": 2}})
+        self.post("node1", "/runs/orders/renew", {"attempt": 1, "metrics": {"load_1m_x100": 123}})
+        metrics = self.console.list_agents()["agents"][0]["metrics"]
+        self.assertEqual((metrics["cpu_pct"], metrics["ram_pct"], metrics["load_1m"]), (45.6, 50.0, 1.23))
+        with self.assertRaisesRegex(control.Error, "fixed_error_code_required"):
+            self.post("node1", "/runs/orders/finish", {"attempt": 1, "state": "failed",
+                                                        "code": "timeout", "message": "private-row-canary"})
+        self.post("node1", "/runs/orders/finish", {"attempt": 1, "state": "failed", "code": "timeout"})
+        self.assertNotIn("private-row-canary", json.dumps(self.console.get_run("orders")))
+        self.assertNotIn("private-row-canary", json.dumps(self.console.list_logs()))
+        for store in ("active", "local"):
+            result = self.console.list_logs(store=store, run_id="orders", limit=2)
+            self.assertEqual(result["backend"], "postgresql")
+            self.assertIn("PostgreSQL", result["target_label"])
+            self.assertEqual(result["total"], 3)
+            self.assertEqual([row["action"] for row in result["logs"]], ["failed", "claimed"])
+            self.assertIsInstance(result["logs"][0]["id"], int)
+            self.assertEqual(result["logs"][0]["at_ms"], int(self.now * 1000))
+        row = self.console.list_logs(search="orders", level="error", agent="node1")["logs"][0]
+        self.assertEqual((row["run_id"], row["actor"]), ("orders", "node1"))
+        with self.assertRaisesRegex(control.Error, "abort_test"):
+            with self.ledger.transaction() as (db, now):
+                control.event(db, now, "cancelled", agent="node1")
+                raise control.Error(409, "abort_test")
+        self.assertEqual(self.console.list_logs(action="cancelled")["total"], 0)
+        self.assertEqual(self.console.list_events(action="cancelled")["events"], [])
+
+    def test_private_studio_preferences_exclude_customer_bindings(self):
+        self.provision()
+        principal = control_center.OPERATOR_PRINCIPAL
+        marker = "private-test-value"
+        blocked = [
+            {"contexts": {"sample": marker}},
+            {"connections": [{"name": "source", "provider": "PostgreSQL", "host": marker}]},
+            {"publish_defaults": {"sync_local_db_bindings": True}},
+            {"publish_defaults": {"bundle_db_connections": True}},
+        ]
+        for config in blocked:
+            with self.assertRaisesRegex(control.Error, "private_bindings_required"):
+                self.console.save_studio_config(principal, {"config": config})
+        saved = self.console.save_studio_config(principal, {
+            "config": {"preferences": {"dark_mode": True}, "publish_defaults": {"pair_local_keys": True}}
+        })
+        self.assertTrue(saved["private_registry"])
+        self.assertTrue(saved["effective"]["preferences"]["dark_mode"])
+        self.assertFalse(saved["effective"]["publish_defaults"]["pair_local_keys"])
+        with self.ledger.transaction() as (db, now):
+            stored = db.execute("SELECT config_json FROM studio_configs").fetchall()
+            self.assertEqual(len(stored), 1)
+            self.assertNotIn(marker, stored[0]["config_json"])
+            # Old config rows must no longer return connections or contexts.
+            db.execute("UPDATE studio_configs SET config_json=?", (json.dumps({**blocked[0], **blocked[1]}),))
+        self.assertNotIn(marker, json.dumps(self.console.get_studio_config(principal)))
+        self.assertNotIn(marker, json.dumps(self.console.list_logs()))

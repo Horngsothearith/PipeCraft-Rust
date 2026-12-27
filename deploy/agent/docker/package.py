@@ -15,10 +15,17 @@ OUTPUT = RELEASE / "pipecraft-agent-docker.zip"
 
 def main():
     files = [
-        ".gitignore", "compose.yaml", "compose.agent.yaml", "worker.env.example",
+        ".gitignore", "compose.yaml", "compose.agent.yaml", "compose.enterprise.yaml",
+        "compose.registry.yaml", "worker.env.example",
+        "deploy/agent/DATABASE.md", "deploy/agent/postgres-publication.sql",
+        "deploy/agent/README.md", DOCKER / "README.md",
+        DOCKER / "enterprise_control.py", DOCKER / "enterprise_private.py",
         DOCKER / "Dockerfile.dockerignore", DOCKER / "worker.sh", DOCKER / "worker.yaml",
         DOCKER / "setup.py", CONTROL / "control.py", CONTROL / "control_center.py",
         CONTROL / "log_store.py", CONTROL / "requirements-postgres.txt",
+        CONTROL / "postgres_ledger.py", CONTROL / "private_registry.py",
+        CONTROL / "README.md", CONTROL / "POSTGRES.md", CONTROL / "PRIVATE_REGISTRY.md",
+        CONTROL / "e2e_compose.py", CONTROL / "e2e_postgres_publication.py",
         CONTROL / "ui/app.js", CONTROL / "ui/index.html", CONTROL / "ui/styles.css",
         "crates/pipecraft-agent/fixtures/orders/project.flow.json",
         "crates/pipecraft-agent/fixtures/orders/expected.csv",

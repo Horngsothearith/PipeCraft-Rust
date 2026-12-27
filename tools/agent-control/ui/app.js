@@ -68,14 +68,14 @@
   const VIEW_META = {
     overview: ["Overview", "Operations overview", "Monitor worker availability, run status and recent activity."],
     jobs: ["Jobs", "Jobs", "Manage signed releases and their default execution settings."],
-    artifacts: ["Releases", "Release catalog", "Browse project artifact folders, version subfolders, manifests and approvals."],
+    artifacts: ["Releases", "Release catalog", "Review release digests, runtimes and deployment approvals."],
     runs: ["Runs", "Runs", "Inspect execution details and cancel queued or running work."],
     schedules: ["Schedules", "Schedules", "Manage recurring runs and upcoming start times in UTC."],
     agents: ["Agents", "Agents", "Manage worker access, availability and dispatch weights."],
     events: ["Audit events", "Audit events", "Review the history of run transitions and operator actions."],
     users: ["Users & roles", "Users & roles", "Manage Control Center and PipeCraft Studio accounts and role permissions."],
-    config: ["Studio config", "Studio configuration", "Manage shared defaults, contexts and DB profiles synced to PipeCraft Studio."],
-    logging: ["Database logging", "Database logging", "Configure full activity logging and switch storage between local SQLite (DB Lite) and an external database."],
+    config: ["Studio config", "Studio configuration", "Manage the defaults shared with PipeCraft Studio."],
+    logging: ["Database logging", "Database logging", "Configure activity logging in the control ledger or an external database."],
   };
 
   function hasPerm(perm) {
@@ -130,7 +130,7 @@
 
   function icon(name, size = 18) {
     const svg = svgElement("svg", { class: "icon", width: size, height: size, "aria-hidden": "true" });
-    const aliases = { jobs: "box", runs: "play", schedules: "calendar", agents: "server" };
+    const aliases = { jobs: "box", artifacts: "layers", runs: "play", schedules: "calendar", agents: "server" };
     svg.append(svgElement("use", { href: `#i-${aliases[name] || name}` }));
     return svg;
   }
@@ -1370,7 +1370,7 @@
             el("td", {}, el("span", { class: "pill " + (status === "Active" ? "pill-enabled" : "pill-neutral"), text: status }),
               recordNote("Expires " + fmtTime(a.expires))),
             el("td", { class: "mono", text: fmtTime(a.registered_at) }),
-            recordActions(status === "Active" ? el("button", {
+            recordActions(status === "Active" && hasPerm("jobs:write") ? el("button", {
               type: "button", class: "btn btn-secondary btn-xs", text: "Register job",
               onclick: () => {
                 openModal("job");
@@ -1841,7 +1841,7 @@
     const backendNames = { sqlite: "SQLite (DB Lite)", postgresql: "PostgreSQL", mysql: "MySQL", sqlserver: "SQL Server" };
     if (meta) {
       const pill = $("logs-store-pill");
-      pill.textContent = meta.fallback_used ? "Fallback: Local SQLite" : (backendNames[meta.backend] || meta.backend);
+      pill.textContent = meta.fallback_used ? "Using control ledger" : (backendNames[meta.backend] || meta.backend);
       pill.className = `pill ${meta.fallback_used ? "pill-queued" : "pill-enabled"}`;
       $("logs-store-label").textContent = meta.target_label || "Active database";
       $("logs-fallback-banner").classList.toggle("hidden", !meta.fallback_used);
@@ -1944,7 +1944,8 @@
     $("log-schema-wrap").classList.toggle("hidden", backend === "mysql");
     $("log-odbc-driver-wrap").classList.toggle("hidden", backend !== "sqlserver");
     const drivers = state.loggingConfig?.status?.drivers || {};
-    const drv = drivers[backend] || { available: isSqlite, driver: isSqlite ? "sqlite3" : null, install_hint: "" };
+    const builtinPg = isSqlite && state.loggingConfig?.private_registry && !$("log-sqlite-path").value.trim();
+    const drv = drivers[builtinPg ? "postgresql" : backend] || { available: isSqlite, driver: isSqlite ? "sqlite3" : null, install_hint: "" };
     const badge = $("log-driver-badge");
     badge.textContent = drv.available ? `Ready · ${drv.driver}` : "Driver missing";
     badge.className = `pill ${drv.available ? "pill-enabled" : "pill-failed"}`;
@@ -1998,7 +1999,8 @@
     const backendNames = { sqlite: "SQLite (DB Lite)", postgresql: "PostgreSQL", mysql: "MySQL", sqlserver: "SQL Server" };
     $("log-version-label").textContent = `Database logging · v${snap.version || 0}${state.loggingDirty ? " (unsaved edits)" : ""}`;
     const pill = $("log-active-pill");
-    pill.textContent = backendNames[saved.backend] || saved.backend || "SQLite (DB Lite)";
+    pill.textContent = (snap.private_registry && saved.uses_builtin_ledger)
+      ? "PostgreSQL" : (backendNames[saved.backend] || saved.backend || "Control ledger");
     pill.className = `pill ${!saved.enabled ? "pill-neutral" : status.healthy === false ? "pill-queued" : "pill-enabled"}`;
     $("log-updated-label").textContent = snap.updated_at
       ? `Last saved ${fmtTime(snap.updated_at)} by ${snap.updated_by || "unknown"}`
@@ -2210,6 +2212,15 @@
   function renderStudioConfig(skipInputs = false) {
     const snap = state.studioConfig;
     if (!snap) return;
+    const localOnly = snap.private_registry !== false;
+    for (const id of ["cfg-add-context", "cfg-add-conn"]) {
+      $(id).closest(".config-card").classList.toggle("hidden", localOnly);
+    }
+    for (const id of ["cfg-pair-keys", "cfg-bundle-db"]) {
+      $(id).closest("label").classList.toggle("hidden", localOnly);
+    }
+    $("cfg-private-note").classList.toggle("hidden", !localOnly);
+    $("cfg-local-note").classList.toggle("hidden", localOnly);
     const shared = snap.shared || { version: 0, updated_by: "", updated_at: 0, config: {} };
     const canWrite = Boolean(snap.can_write_shared && hasPerm("studio:sync_write"));
     $("cfg-version-label").textContent = `Shared config · v${shared.version}${state.configDirty ? " (unsaved edits)" : ""}`;
@@ -2232,8 +2243,8 @@
       $("cfg-os").value = pd.os || "any";
       $("cfg-ttl").value = String(pd.ttl_days || 30);
       $("cfg-enqueue").checked = Boolean(pd.enqueue_now);
-      $("cfg-pair-keys").checked = pd.pair_local_keys !== false;
-      $("cfg-bundle-db").checked = Boolean(pd.bundle_db_connections);
+      $("cfg-pair-keys").checked = !localOnly && pd.pair_local_keys !== false;
+      $("cfg-bundle-db").checked = !localOnly && Boolean(pd.bundle_db_connections);
     }
     for (const id of ["cfg-tenant", "cfg-env", "cfg-pool", "cfg-binding", "cfg-os", "cfg-ttl", "cfg-enqueue", "cfg-pair-keys", "cfg-bundle-db"]) {
       $(id).disabled = !canWrite;

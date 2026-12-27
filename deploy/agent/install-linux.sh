@@ -10,14 +10,20 @@ fail() {
 }
 
 check=0
-if [ "$#" -eq 0 ]; then
-    fail "Usage: $0 [--check] BIN_DIR AGENT HTTPS_ORIGIN TENANT ENVIRONMENT POOL BINDING"
-fi
-if [ "$1" = --check ]; then
-    check=1
-    shift
-fi
-[ "$#" -eq 7 ] || fail "Usage: $0 [--check] BIN_DIR AGENT HTTPS_ORIGIN TENANT ENVIRONMENT POOL BINDING"
+allow_db=0
+registry_url=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) check=1; shift ;;
+        --allow-db) allow_db=1; shift ;;
+        --private-registry-url)
+            [ -n "${2:-}" ] || fail "Missing private registry URL"
+            registry_url=$2
+            shift 2 ;;
+        *) break ;;
+    esac
+done
+[ "$#" -eq 7 ] || fail "Usage: $0 [--check] [--private-registry-url URL] [--allow-db] BIN_DIR AGENT HTTPS_ORIGIN TENANT ENVIRONMENT POOL BINDING"
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'Requires Linux x86-64'
 
 src=$(CDPATH='' cd -- "$1" && pwd -P)
@@ -27,8 +33,11 @@ shift
 [ -f "$here/pipecraft-agent.service" ] || fail 'Install the service unit beside this script'
 
 initialize() {
-    "$1/pipecraft-agent" init --root "$2" --agent "$3" --endpoint "$4" \
+    set -- "$1/pipecraft-agent" init --root "$2" --agent "$3" --endpoint "$4" \
         --tenant "$5" --environment "$6" --pool "$7" --binding "$8"
+    if [ -n "$registry_url" ]; then set -- "$@" --private-registry-url "$registry_url"; fi
+    if [ "$allow_db" -eq 1 ]; then set -- "$@" --allow-db; fi
+    "$@"
 }
 
 # Exercise the real child sandbox and the exact configuration before creating

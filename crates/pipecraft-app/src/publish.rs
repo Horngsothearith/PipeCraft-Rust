@@ -2,7 +2,7 @@
 //! Matches pipecraft-agent's exact `PipeCraft/v1` wire format and `csv-v1` / `db-v1` policies.
 
 use pipecraft_app::design::{
-    sha256_hex, validate_for_agent, validate_for_agent_bundled, validate_id, Plan, RUNTIME_CSV,
+    private_setting, Design, sha256_hex, validate_for_agent, validate_for_agent_bundled, validate_id, Plan, RUNTIME_CSV,
     RUNTIME_DB,
 };
 use pipecraft_core::{
@@ -57,9 +57,10 @@ pub struct PublishSettings {
     pub ttl_days: u64,
     pub enqueue_now: bool,
     pub pair_local_keys: bool,
-    #[serde(default)]
+    // Data transfer options must be selected locally for this publish.
+    #[serde(skip)]
     pub sync_local_db_bindings: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub bundle_db_connections: bool,
 }
 
@@ -301,7 +302,7 @@ pub fn suggest_next_version(workspace: &Workspace, job_id: &str) -> String {
         }
     }
     if max_n > 0 {
-        return format!("v{}", max_n + 1);
+        return format!("v{}", max_n.saturating_add(1));
     }
     // If an earlier unversioned release exists for this workspace, start versioned publishes at v2.
     let releases_dir = publish_dir(workspace).join("releases");
@@ -428,27 +429,36 @@ struct SignedBundle {
     plan: Plan,
 }
 
+// Use a typed allowlist. Deserializing directly avoids decrypting DPAPI
+// credentials. Passwords remain on the worker, even in the SQLite demo.
+fn local_profile_metadata(workspace: &Workspace, name: &str) -> Result<Value, String> {
+    check_name(name).map_err(|_| "Invalid DB connection binding.")?;
+    let path = workspace.connections_dir().join(format!("{name}.db.json"));
+    let raw = read_limited(&path, MAX_CONNECTION_BYTES)
+        .map_err(|e| format!("Could not load local DB connection '{name}'. {e}"))?;
+    let bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    let mut profile: pipecraft_core::database::DbProfile = serde_json::from_slice(bytes)
+        .map_err(|_| "Invalid local DB connection.")?;
+    profile.name = name.into();
+    profile.validate().map_err(|e| e.to_string())?;
+    if let Some(message) = check_dpapi_warning(name, bytes) {
+        return Err(message);
+    }
+    if [&profile.name, &profile.host, &profile.driver, &profile.database, &profile.username, &profile.extra]
+        .iter().any(|value| private_setting(value)) {
+        return Err("Remove private paths and inline credentials from the DB profile before sharing its metadata.".into());
+    }
+    profile.protected_password.clear();
+    serde_json::to_value(profile).map_err(|_| "Could not encode DB profile metadata.".into())
+}
+
 fn build_bundled_connections(workspace: &Workspace, bindings: &[String]) -> Result<Vec<u8>, String> {
     let mut map = serde_json::Map::new();
     for name in bindings {
-        let mut profile = workspace
-            .open_connection(name)
-            .map_err(|e| format!("Could not load DB connection '{name}': {e}"))?;
-        let password = profile.plain_password.clone();
-        profile.protected_password.clear();
-        profile.plain_password.clear();
-        let mut obj = serde_json::to_value(&profile)
-            .map_err(|e| format!("Could not encode DB connection '{name}': {e}"))?;
-        if let Some(m) = obj.as_object_mut() {
-            m.insert("name".into(), Value::String(name.clone()));
-            if !password.is_empty() && profile.password_env.trim().is_empty() {
-                m.insert("password".into(), Value::String(password));
-            }
-        }
-        map.insert(name.clone(), obj);
+        map.insert(name.clone(), local_profile_metadata(workspace, name)?);
     }
     serde_json::to_vec_pretty(&Value::Object(map))
-        .map_err(|e| format!("Could not encode connections.json: {e}"))
+        .map_err(|e| format!("Could not encode connections.json. {e}"))
 }
 
 fn build_signed_bundle(
@@ -715,7 +725,7 @@ fn check_dpapi_warning(name: &str, bytes: &[u8]) -> Option<String> {
         .is_some_and(|s| !s.trim().is_empty());
     if has_protected && !has_env {
         Some(format!(
-            "Warning: connection '{name}' uses a Windows DPAPI-encrypted password (protectedPassword) without password_env. Linux workers cannot decrypt DPAPI blobs unless password_env or plaintext worker credentials are provided."
+            "Set password_env for '{name}' and provision the password on the worker before sharing the profile metadata."
         ))
     } else {
         None
@@ -815,19 +825,8 @@ fn sync_local_db_connections_to_agent(
     )?;
     let mut synced = Vec::with_capacity(bindings.len());
     for name in bindings {
-        check_name(name).map_err(|_| format!("Invalid DB connection name '{name}'."))?;
-        let local_path = workspace.connections_dir().join(format!("{name}.db.json"));
-        require_local(&local_path).map_err(|e| e.to_string())?;
-        if !local_path.is_file() {
-            return Err(format!(
-                "Missing DB connection '{name}.db.json' in Workspace\\Connections. Create it in DB Connections or disable 'Bind local DB connections to Docker worker (dev only)'."
-            ));
-        }
-        let bytes = read_limited(&local_path, MAX_CONNECTION_BYTES)
-            .map_err(|e| format!("Could not read DB connection '{name}.db.json': {e}"))?;
-        if let Some(warning) = check_dpapi_warning(name, &bytes) {
-            progress(&warning);
-        }
+        let bytes = serde_json::to_vec_pretty(&local_profile_metadata(workspace, name)?)
+            .map_err(|_| "Could not encode DB profile metadata.")?;
         let tmp_remote = format!("/state/connections/.pc-conn-{}.tmp", random_hex(6)?);
         let dst_remote = format!("/state/connections/{name}.db.json");
         progress(&format!(
@@ -925,7 +924,7 @@ fn deploy_local_docker(
     });
     if let Some(ref conn_bytes) = bundle.connections_json {
         payload["connections_json"] = Value::String(String::from_utf8_lossy(conn_bytes).into_owned());
-        progress("Pushing signed artifact + bundled DB connections to Control Center registry…");
+        progress("Sending signed artifact and profile metadata to the local SQLite registry…");
     } else {
         progress("Pushing signed artifact to Control Center registry…");
     }
@@ -1197,7 +1196,7 @@ pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
-fn dev_console(raw: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn dev_console(raw: &str) -> Result<reqwest::Url, String> {
     const LOCAL_ONLY: &str = "Enter a loopback console URL such as https://localhost:8443. For enterprise use Export design.";
     let url = reqwest::Url::parse(raw.trim()).map_err(|_| LOCAL_ONLY)?;
     if !matches!(url.scheme(), "https" | "http")
@@ -1299,7 +1298,7 @@ fn deploy_local_https(
     }
     let catalog: Value = serde_json::from_reader(response.take(4 * 1024 * 1024))
         .map_err(|_| "Cannot identify the local development console.")?;
-    if !catalog["artifacts"].is_array() {
+    if catalog["private_registry"] != false || !catalog["artifacts"].is_array() {
         return Err("Expected the local development registry.".into());
     }
 
@@ -1359,7 +1358,7 @@ fn deploy_local_https(
     });
     if let Some(ref conn_bytes) = bundle.connections_json {
         payload["connections_json"] = Value::String(String::from_utf8_lossy(conn_bytes).into_owned());
-        progress("Pushing signed artifact + bundled DB connections to Control Center registry…");
+        progress("Sending signed artifact and profile metadata to the local SQLite registry…");
     } else {
         progress("Pushing signed artifact to Control Center registry…");
     }
@@ -1473,11 +1472,19 @@ pub fn execute_publish(
         PublishMode::LocalDocker => dev_console(&req.settings.console_url)
             .or_else(|_| dev_console("https://localhost:8443"))?,
     };
-    let _ = save_settings(workspace, &req.settings);
+    let mut stored = req.settings.clone();
+    stored.console_url = console_url.as_str().trim_end_matches('/').to_owned();
+    save_settings(workspace, &stored)?;
 
     log("Validating flow and signing portable artifact…");
     let version = req.version.trim().to_string();
-    let versioned_bytes = stamp_project_version(&req.project_bytes, name, &version)?;
+    if private_setting(name) || private_setting(&req.description) {
+        return Err("Remove paths and credentials from the job name and description.".into());
+    }
+    let design = Design::for_local_development(
+        &req.project_bytes, &req.job_id, req.settings.bundle_db_connections,
+    )?;
+    let versioned_bytes = stamp_project_version(design.as_bytes(), name, &version)?;
     let ttl_secs = req.settings.ttl_days.clamp(1, 365) * 86400;
     let bundle = build_signed_bundle(
         workspace,
@@ -1573,6 +1580,46 @@ mod tests {
         signature::UnparsedPublicKey::new(&signature::ED25519, pub_key)
             .verify(&msg, &sig)
             .expect("signature must verify under PipeCraft/v1 domain");
+    }
+
+    #[test]
+    fn dev_publish_rejects_remote_hosts_and_stale_binding_flags() {
+        for url in ["https://example.org", "https://localhost.example.org", "https://localhost:8443@example.org",
+                    "http://127.0.0.1.example.org", "http://127.0.0.1/path", "http://[::1]?proxy=x"] {
+            assert!(dev_console(url).is_err(), "{url}");
+        }
+        assert!(dev_console("https://localhost:8443/").is_ok());
+        assert!(dev_console("http://[::1]:8443").is_ok());
+        for remote in ["tcp://example.org:2375", "ssh://remote", "npipe:////remote/pipe/docker_engine"] {
+            assert!(!local_daemon(remote));
+        }
+        let mut raw = serde_json::to_value(PublishSettings::default()).unwrap();
+        raw["bundle_db_connections"] = json!(true);
+        raw["sync_local_db_bindings"] = json!(true);
+        let restored: PublishSettings = serde_json::from_value(raw).unwrap();
+        assert!(!restored.sync_local_db_bindings && !restored.bundle_db_connections);
+    }
+
+    #[test]
+    fn local_metadata_never_copies_passwords_or_unrecognized_fields() {
+        let dir = std::env::temp_dir().join(format!("pc-metadata-test-{}", random_hex(6).unwrap()));
+        let ws = Workspace::open(&dir).unwrap();
+        let file = ws.connections_dir().join("local.db.json");
+        let mut conn = json!({"name":"local","provider":"PostgreSQL","host":"pg",
+            "password":"DONOTCOPY","protectedPassword":"DONOTCOPY","extra_data":"DONOTCOPY"});
+        fs::write(&file, conn.to_string()).unwrap();
+        assert!(local_profile_metadata(&ws, "local").is_err());
+        conn["passwordEnv"] = json!("PGPASS");
+        fs::write(&file, conn.to_string()).unwrap();
+        let raw = build_bundled_connections(&ws, &["local".into()]).unwrap();
+        let encoded = String::from_utf8(raw).unwrap();
+        assert!(!encoded.contains("DONOTCOPY"));
+        assert!(encoded.contains("PGPASS"));
+        conn["extra"] = json!("SSLmode=require;PWD=DONOTCOPY");
+        fs::write(&file, conn.to_string()).unwrap();
+        assert!(local_profile_metadata(&ws, "local").is_err());
+        drop(ws);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

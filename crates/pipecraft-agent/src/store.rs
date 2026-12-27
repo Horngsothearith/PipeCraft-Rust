@@ -167,9 +167,12 @@ impl Config {
         }
     }
 
+    pub fn uses_private_registry(&self) -> bool {
+        self.private_registry.is_some() || self.private_registry_url.is_some()
+    }
+
     pub fn runtimes(&self) -> Vec<&'static str> {
-        if (self.private_registry.is_some() || self.private_registry_url.is_some()) && self.allow_db
-        {
+        if self.uses_private_registry() && self.allow_db {
             vec![RUNTIME_DB]
         } else if self.allow_db {
             vec![RUNTIME, RUNTIME_DB]
@@ -206,11 +209,20 @@ impl Config {
         }
         if let Some(url) = &self.endpoint {
             let origin = crate::control::validate_origin(url, self.dev_loopback)?;
-            if let Some(root) = &self.private_registry {
+            if self.uses_private_registry() && !self.dev_loopback {
                 ensure!(
-                    !self.dev_loopback && origin.port_or_known_default() == Some(443),
+                    origin.port_or_known_default() == Some(443),
                     "private deployment requires mTLS on port 443"
                 );
+                if let Some(url) = &self.private_registry_url {
+                    ensure!(
+                        origin != crate::control::validate_origin(url, false)?,
+                        "the private registry and control plane require separate origins"
+                    );
+                }
+            }
+            if let Some(root) = &self.private_registry {
+                ensure!(!self.dev_loopback, "registry mounts require mTLS");
                 require_local(root)?;
             }
         } else {

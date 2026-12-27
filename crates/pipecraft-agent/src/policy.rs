@@ -138,9 +138,12 @@ fn push_unique_binding(bindings: &mut Vec<String>, name: &str) -> Result<(), Str
 
 // This prevents SQL batches. The database enforces the read-only transaction.
 pub fn source_slice(values: &[String]) -> Result<(&str, usize), String> {
-    let sql = values[1].trim();
+    let [_, query, bound] = values else {
+        return Err(INVALID.into());
+    };
+    let sql = query.trim();
     let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
-    let limit: usize = values[2].trim().parse().map_err(|_| INVALID)?;
+    let limit: usize = bound.trim().parse().map_err(|_| INVALID)?;
     if !sql.split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("SELECT"))
         || sql.contains(';') || sql.contains("--") || sql.contains("/*")
         || limit > MAX_ROWS

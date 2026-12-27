@@ -358,6 +358,13 @@ class PrivateRegistryMtlsTests(unittest.TestCase):
                            tls_ctx=ci_ctx)
         self.assertEqual(s, 403)
 
+        db_digest, db_proj, db_release, conns = make_bundle("Embedded", with_connections=True)
+        s, _, body = http_req(self.port, "POST", f"/releases/{db_digest}",
+                              {"project": db_proj.decode(), "release": db_release.decode(),
+                               "connections": conns.decode()}, tls_ctx=ci_ctx)
+        self.assertEqual(s, 403)
+        self.assertEqual(json.loads(body)["error"], "private_bindings_required")
+
         # Publish -> Approve -> Fetch over real mTLS
         s, _, _ = http_req(self.port, "POST", f"/releases/{digest}",
                            {"project": proj.decode(), "release": rel.decode()}, tls_ctx=ci_ctx)

@@ -1883,6 +1883,7 @@ class Ledger:
                       and {"attempt", "state", "code"}.issubset(body)
                       and set(body).issubset({"attempt", "state", "code", "message"})
                       and isinstance(code, str) and code in CODES)
+                check(not self.private_mode or "message" not in body, "fixed_error_code_required")
                 if "message" in body and body["message"] is not None:
                     error_message = sanitize_error_message(body["message"])
                 check(active or (state == "failed" and row["code"] == code), "invalid_transition", 409)

@@ -2,9 +2,22 @@
 
 Native Rust port of **PipeCraft Studio** — single standalone 64-bit Windows executable (`PipeCraft-Rust.exe`), zero .NET runtime, zero WebView2, flat UTF-8 arena tables, multi-core `rayon` expression evaluation, and full feature parity with PipeCraft Studio.
 
-## Run the agent with Docker Compose
+## Run the self-managed enterprise pilot
 
-From the folder containing `compose.yaml`, run `docker compose up -d --build --wait`. This starts a Linux x86-64 worker, a private scheduler and a [local Control Center](https://localhost:8443). Get the sign-in token with `docker compose exec console cat /control/operator.token`. The console uses a local certificate.
+The [system map review](SYSTEM-MAP-REVIEW.md) maps the attached architecture to this workspace and lists the remaining rollout checks. Use this separate Compose project for the PostgreSQL ledger, reference-only catalog, private registry, independent signing and approval identities, and an outbound mTLS worker.
+
+```sh
+docker compose -f compose.enterprise.yaml up -d --build --wait
+docker compose -f compose.enterprise.yaml exec console cat /control/operator.token
+```
+
+Open [Control Center](https://localhost:8543) with the local operator token. The synthetic `first-run` should finish with nine paid orders and three rejects. Only the pinned example has automatic approval. Starting this project leaves existing SQLite history and workers in place.
+
+For a customer deployment, follow the [private Git export](crates/pipecraft-app/PRIVATE_EXPORT.md), [registry and approval](tools/agent-control/PRIVATE_REGISTRY.md), [PostgreSQL control plane](tools/agent-control/POSTGRES.md) and [native worker](deploy/agent/README.md) guides. The [database pool](deploy/agent/DATABASE.md) is a separate opt-in deployment.
+
+## Run the local SQLite development stack
+
+From the folder containing `compose.yaml`, run `docker compose up -d --build --wait`. This starts a Linux x86-64 worker, a private scheduler and a [local Control Center](https://localhost:8443). Get the sign-in token with `docker compose exec console cat /control/operator.token`. This mode permits direct package transfers for development. Keep customer workloads on the private release path.
 
 See the [Docker guide](deploy/agent/docker/README.md) for the signed sample export, persistent data and the standalone worker that connects to an existing controller.
 
@@ -32,7 +45,7 @@ See the [Docker guide](deploy/agent/docker/README.md) for the signed sample expo
   - Per-attempt OS confinement: Windows capability-free AppContainer + Job Object + ancestor pinning; Linux unprivileged Landlock + x86-64 seccomp BPF + `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*` + `close_range`
   - Built-in Windows Service Control Manager (`service`) and Linux systemd (`serve`) host integration, plus offline `demo`, `pack`, `approve`, `install-release`, `stage-input`, and `run` CLI commands
 - `deploy/agent`: Unattended service installers and deployment guide (`install-windows.ps1`, `install-linux.sh`, `pipecraft-agent.service`, `README.md`)
-- `tools/agent-control`: Reference single-node SQLite control plane (`control.py`) with pool **job load balancing** (`least_loaded`, `round_robin`, `weighted`, `fifo`, worker weights, graceful draining, failover grace), **PipeCraft Control Center** web console (`control_center.py` + `ui/`), mTLS leaf pinning, binding-aware scheduling, cross-platform tests and Docker Compose integration tests
+- `tools/agent-control` contains the control API and scheduler, PostgreSQL and SQLite ledgers, the Control Center web console, a separately deployed private registry, and integration tests.
 
 ## Build & test
 
@@ -44,4 +57,4 @@ cargo test --locked -p pipecraft-agent -p pipecraft-core
 cargo run --release -p pipecraft-core --example bench
 ```
 
-To test Docker deployment in a temporary Compose project, run `python -B tools/agent-control/e2e_compose.py`. To rebuild the portable Docker ZIP beside the other agent releases, run `python -B deploy/agent/docker/package.py` with the release notices present in the sibling `PipeCraft-Agent-Release` directory.
+Run `python -B tools/agent-control/e2e_compose.py --enterprise` to verify a scheduled export, restart and revocation in a disposable project. Omit `--enterprise` for the development stack. To rebuild the portable Docker ZIP beside the other agent releases, run `python -B deploy/agent/docker/package.py` with the release notices present in the sibling `PipeCraft-Agent-Release` directory.

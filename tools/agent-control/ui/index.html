@@ -581,13 +581,13 @@
           <div id="events-logs-panel" class="panel records-panel hidden">
             <div id="logs-store-banner" class="logs-store-bar">
               <div class="logs-store-info">
-                <span class="pill pill-enabled" id="logs-store-pill">SQLite</span>
+                <span class="pill pill-enabled" id="logs-store-pill">Control ledger</span>
                 <span id="logs-store-label" class="record-note mono">Active database</span>
               </div>
               <div class="logs-store-actions">
                 <select id="logs-store-filter" class="input input-sm" aria-label="Select log database store">
                   <option value="active">Active database</option>
-                  <option value="local">Local SQLite (DB Lite)</option>
+                  <option value="local">Control ledger</option>
                 </select>
                 <button type="button" id="logs-open-config-btn" class="btn btn-secondary btn-xs hidden">
                   <svg class="icon" aria-hidden="true"><use href="#i-database"/></svg>Configure database logging
@@ -800,7 +800,8 @@
                     <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy URL
                   </button>
                 </div>
-                <p class="field-help">Database passwords and DPAPI tokens are never stored in synced configuration. Use <code>password_env</code> for shared credentials or keep passwords locally in Studio.</p>
+                <p id="cfg-private-note" class="field-help hidden">Keep contexts and database profiles in the customer network. Configure bindings directly on the assigned worker.</p>
+                <p id="cfg-local-note" class="field-help">Database passwords and DPAPI tokens are never stored in synced configuration. Use <code>password_env</code> for shared credentials or keep passwords locally in Studio.</p>
               </div>
             </section>
 
@@ -836,7 +837,7 @@
             <div class="config-meta">
               <div class="log-title-line">
                 <strong id="log-version-label">Database logging · v0</strong>
-                <span class="pill pill-enabled" id="log-active-pill">SQLite (DB Lite)</span>
+                <span class="pill pill-enabled" id="log-active-pill">Control ledger</span>
               </div>
               <span id="log-updated-label" class="record-note">Using built-in local default</span>
             </div>
@@ -906,7 +907,7 @@
                 <div>
                   <label class="field-label" for="log-backend">Database engine</label>
                   <select id="log-backend" class="input">
-                    <option value="sqlite">SQLite (DB Lite — Local default)</option>
+                    <option value="sqlite">Control ledger or custom SQLite file</option>
                     <option value="postgresql">PostgreSQL</option>
                     <option value="mysql">MySQL / MariaDB</option>
                     <option value="sqlserver">SQL Server (ODBC)</option>
@@ -915,8 +916,8 @@
                 </div>
 
                 <div id="log-sqlite-fields">
-                  <label class="field-label" for="log-sqlite-path">Custom SQLite file path <span>(optional — blank uses built-in DB Lite)</span></label>
-                  <input id="log-sqlite-path" class="input mono" maxlength="512" placeholder="Blank = built-in control.db (or e.g. logs/activity.db)">
+                  <label class="field-label" for="log-sqlite-path">Custom SQLite file path <span>(optional)</span></label>
+                  <input id="log-sqlite-path" class="input mono" maxlength="512" placeholder="Leave blank to use the control ledger">
                 </div>
 
                 <div id="log-ext-fields" class="hidden">
@@ -980,7 +981,7 @@
 
                 <div class="config-checks">
                   <label class="reset-option"><input type="checkbox" id="log-auto-create" checked><span>Auto-create log table and indexes if missing</span></label>
-                  <label class="reset-option"><input type="checkbox" id="log-fallback" checked><span>Fall back to local SQLite (DB Lite) if external DB is unavailable</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-fallback" checked><span>Use the control ledger if the external database is unavailable</span></label>
                   <label class="reset-option" id="log-migrate-on-save-wrap"><input type="checkbox" id="log-migrate-on-save"><span>Migrate existing local logs when saving</span></label>
                 </div>
               </div>
@@ -998,7 +999,7 @@
                   <div><dt>Active target</dt><dd id="log-diag-target" class="mono">–</dd></div>
                   <div><dt>Health</dt><dd id="log-diag-health">–</dd></div>
                   <div><dt>Active log rows</dt><dd id="log-diag-active-count" class="mono">–</dd></div>
-                  <div><dt>Local DB Lite rows</dt><dd id="log-diag-local-count" class="mono">–</dd></div>
+                  <div><dt>Control ledger rows</dt><dd id="log-diag-local-count" class="mono">–</dd></div>
                   <div><dt>Fallback writes</dt><dd id="log-diag-fallback-count" class="mono">0</dd></div>
                   <div><dt>Last write (UTC)</dt><dd id="log-diag-last-write" class="mono">–</dd></div>
                   <div class="log-diag-wide"><dt>Last error</dt><dd id="log-diag-last-error" class="mono">None</dd></div>

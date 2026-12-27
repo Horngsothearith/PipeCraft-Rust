@@ -13,6 +13,8 @@
 !bin/pipecraft-runner
 !tools/agent-control/control.py
 !tools/agent-control/control_center.py
+!tools/agent-control/log_store.py
+!tools/agent-control/private_registry.py
 !tools/agent-control/postgres_ledger.py
 !tools/agent-control/requirements-postgres.txt
 !deploy/agent/docker/enterprise_private.py

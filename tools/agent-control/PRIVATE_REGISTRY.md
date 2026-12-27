@@ -1,11 +1,11 @@
 # PipeCraft Private Registry
 
-Standalone immutable signed-release store implementing the **Private registry** node from the PipeCraft Enterprise architecture with **three role-separated mTLS identities**:
+The private registry stores signed designs by digest inside the customer network. Use a separate mTLS identity for each role.
 
 | Role | Direction | Allowed operations |
 | --- | --- | --- |
-| `ci` | Private CI & signing → Private registry | `POST /releases/<digest>` (write-once publish of `project.flow.json`, `release.json`, optional `connections.json`), `GET /releases`, `GET /releases/<digest>` (metadata) |
-| `approver` | Independent approver → Private registry | `GET /releases`, `GET /releases/<digest>`, `GET /releases/<digest>/<project.flow.json\|release.json\|connections.json>`, `PUT /releases/<digest>/approval.json` (monotonic scope-pinned promotion) |
+| `ci` | Private CI & signing → Private registry | `POST /releases/<digest>` publishes the immutable `project.flow.json` and `release.json` pair. CI may list and inspect metadata. |
+| `approver` | Independent approver → Private registry | List and inspect releases, fetch the signed pair and `PUT /releases/<digest>/approval.json` for the approved scope and binding. |
 | `agent` | Agent pools (Windows / Linux) → Private registry | `GET /releases/<digest>` and `GET /releases/<digest>/<file>` **only** when an active, unexpired approval matches the agent's enrolled `(tenant, environment, pool, binding)` |
 
 The registry holds **no signing private keys** and **no control-plane ledger**. Both Ed25519 signatures (release + approval) are verified locally by `pipecraft-agent` against its trust roots (`trust/release.pub` and `trust/approval.pub`).
@@ -22,16 +22,30 @@ python private_registry.py --root /var/lib/pipecraft-registry serve --host 0.0.0
 
 ## Agent & CI CLI workflow
 
+Give each identity separate state. Provide the CA bundle in `trust/ca.pem`, the two distinct public keys in `trust/release.pub` and `trust/approval.pub`, and the client chain plus private key in the corresponding `trust/ci.pem`, `trust/approver.pem` or `trust/client.pem`. Enroll CI and the worker on the [control service](POSTGRES.md) too. The registry and control endpoints must have different origins. The mTLS registry refuses bundled connections. Resolve profiles locally on the assigned worker.
+
+Initialize each state on its own host, then provision its trust files. Substitute the digest returned by `pack` for `DIGEST` in subsequent commands.
+
 ```text
-# 1. CI publishes signed release (no approval required yet)
-pipecraft-agent publish-private --config ci/agent.json --digest <DIGEST> --from ci/registry/<DIGEST> --registry-url https://registry:9444
+pipecraft-agent init --root ci --agent ci-01 --endpoint https://control --private-registry-url https://registry:9444 --tenant acme --environment prod --pool batch --binding v1
+pipecraft-agent init --root approver --agent approver-01 --private-registry-url https://registry:9444 --tenant acme --environment prod --pool batch --binding v1
+pipecraft-agent init --root worker --agent worker-01 --endpoint https://control --private-registry-url https://registry:9444 --tenant acme --environment prod --pool batch --binding v1
 
-# 2. Independent approver fetches CI-signed files, verifies release signature, signs & pushes approval.json
-pipecraft-agent approve --config approver/agent.json --digest <DIGEST> --key approver/private.key --registry-url https://registry:9444
+# CI checks out the reviewed design, signs it and publishes only to the registry.
+pipecraft-agent pack --config ci/agent.json --project designs/orders/project.flow.json --key ci/release.key
+pipecraft-agent publish-private --config ci/agent.json --digest DIGEST --from ci/registry/DIGEST --registry-url https://registry:9444
 
-# 3. Worker initialized with --private-registry-url fetches approved bundles on claim
-pipecraft-agent init --root worker --agent worker-01 --endpoint https://control --private-registry-url https://registry:9444
+# The independent reviewer approves the exact digest.
+pipecraft-agent approve --config approver/agent.json --digest DIGEST --key approver/approval.key --registry-url https://registry:9444
+
+# Hand back only approver/registry/DIGEST/approval.json to CI in approved/.
+pipecraft-agent register-private --config ci/agent.json --digest DIGEST --from ci/registry/DIGEST --approval-dir approved --release-id orders-v1
+
+# The worker polls for claims and retrieves the approved files privately.
+pipecraft-agent serve --config worker/agent.json
 ```
+
+The registry enforces role, scope, digest and approval-window checks. CI verifies both signatures before registering metadata. Workers verify both again before execution. A fresh attempt needs registry access even if the digest was previously cached.
 
 ## Local development mode (loopback only)
 

@@ -473,6 +473,9 @@ class Registry:
 
     def publish_bundle(self, who, digest, project_bytes, release_bytes, connections_bytes=None):
         check(who["role"] == "ci", "forbidden", 403)
+        # The loopback fixture supports legacy packages. A deployed registry
+        # receives logical binding names only, never worker connection profiles.
+        check(who["auth"] == "token" or connections_bytes is None, "private_bindings_required", 403)
         scope = (who["tenant"], who["environment"], who["pool"])
         runtime, has_connections = validate_release_bundle(
             digest, project_bytes, release_bytes, connections_bytes
@@ -635,6 +638,7 @@ class Registry:
             rel = db.execute("SELECT * FROM releases WHERE digest=?", (digest,)).fetchone()
             check(rel is not None and (rel["tenant"], rel["environment"], rel["pool"]) == scope,
                   "not_found", 404)
+            check(who["auth"] == "token" or not rel["has_connections"], "private_bindings_required", 403)
             if who["role"] == "approver":
                 check(filename in RELEASE_FILES, "forbidden", 403)
             else:
@@ -800,7 +804,8 @@ class Handler(BaseHTTPRequestHandler):
             check(ctype == "application/json", "expected_json", 415)
             raw = self._read_body(MAX_PUBLISH_BODY)
             body = parse_strict_json(raw)
-            check(isinstance(body, dict), "invalid_request")
+            check(isinstance(body, dict) and set(body) <= {"project", "release", "connections"},
+                  "invalid_request")
             proj_text = body.get("project")
             rel_text = body.get("release")
             conn_text = body.get("connections")

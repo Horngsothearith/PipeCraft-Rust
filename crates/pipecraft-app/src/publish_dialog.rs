@@ -1,6 +1,6 @@
 use crate::cloud_sync::CloudSession;
 use crate::publish::{
-    execute_publish, load_settings, next_version_label, open_url_in_browser, slugify_id,
+    dev_console, execute_publish, load_settings, next_version_label, open_url_in_browser, slugify_id,
     suggest_next_version, PublishMode, PublishOutcome, PublishRequest, PublishSettings,
 };
 use crate::theme::Palette;
@@ -74,6 +74,15 @@ impl Default for PublishDialogState {
     }
 }
 
+// Auto-fill only the exact local origin that issued this session. Never send a
+// hosted Studio login or its CA settings to a separate development console.
+fn matches_session(settings: &PublishSettings, session: &CloudSession) -> bool {
+    let Ok(desired) = dev_console(&settings.console_url) else { return false; };
+    dev_console(&session.console_url).is_ok_and(|url| url == desired)
+        && (settings.ca_cert_path.trim().is_empty()
+            || settings.ca_cert_path.trim() == session.ca_cert_path.trim())
+}
+
 impl PublishDialogState {
     pub fn open_dialog(
         &mut self,
@@ -96,6 +105,9 @@ impl PublishDialogState {
         self.job_id = slugify_id(base_name);
         self.version = suggest_next_version(workspace, &self.job_id);
         self.local_dev = false;
+        self.settings.bundle_db_connections = false;
+        self.settings.sync_local_db_bindings = false;
+        self.operator_token.clear();
         self.description.clear();
         self.log_lines.clear();
         self.last_outcome = None;
@@ -302,12 +314,11 @@ impl PublishDialogState {
         let mut settings = self.settings.clone();
         let mut operator_token = std::mem::take(&mut self.operator_token);
         if settings.mode == PublishMode::LocalHttps {
-            if let Some(sess) = active_session {
+            if let Some(sess) = active_session.filter(|s| matches_session(&settings, s)) {
                 if operator_token.trim().is_empty() {
                     operator_token = sess.access_token.clone();
-                }
-                if settings.ca_cert_path.trim().is_empty() && !sess.ca_cert_path.trim().is_empty() {
                     settings.ca_cert_path = sess.ca_cert_path.clone();
+                    settings.compose_file = sess.compose_file.clone();
                 }
             }
         }
@@ -323,7 +334,9 @@ impl PublishDialogState {
         self.log_lines.clear();
         self.last_error = None;
         self.last_outcome = None;
-        self.precheck_error = None;
+        self.settings.bundle_db_connections = false;
+        self.settings.sync_local_db_bindings = false;
+        self.recheck_local_validation(project);
 
         let ws = workspace.clone();
         let egui_ctx = ctx.clone();
@@ -402,7 +415,7 @@ impl PublishDialogState {
         }
 
         let working = self.rx.is_some();
-        let guest_blocked = self.local_dev && guest_mode && active_session.is_none();
+        let guest_blocked = guest_mode && active_session.is_none();
         let mut open = self.open;
         let mut do_publish = false;
         let mut do_close = false;
@@ -438,6 +451,9 @@ impl PublishDialogState {
                                 ui.selectable_value(&mut self.local_dev, true, "Local development");
                                 if previous != self.local_dev {
                                     self.operator_token.clear();
+                                    self.settings.bundle_db_connections = false;
+                                    self.settings.sync_local_db_bindings = false;
+                                    self.recheck_local_validation(project);
                                     self.refresh_design(project);
                                 }
                             });
@@ -596,6 +612,7 @@ impl PublishDialogState {
                         }
 
                         // Target mode selector
+                        let previous_mode = self.settings.mode;
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Target").size(12.0).strong().color(pal.ink));
                             ui.radio_value(
@@ -609,8 +626,15 @@ impl PublishDialogState {
                                 "Loopback console",
                             );
                         });
+                        if previous_mode != self.settings.mode {
+                            self.settings.bundle_db_connections = false;
+                            self.settings.sync_local_db_bindings = false;
+                            self.operator_token.clear();
+                            self.recheck_local_validation(project);
+                        }
+                        let local_session = active_session.filter(|s| matches_session(&self.settings, s));
                         if self.settings.mode == PublishMode::LocalHttps {
-                            if let Some(sess) = active_session {
+                            if let Some(sess) = local_session {
                                 ui.add_space(6.0);
                                 egui::Frame::none()
                                     .fill(pal.green_bg)
@@ -713,12 +737,16 @@ impl PublishDialogState {
                                     ui.label(
                                         RichText::new("Console URL").size(12.0).color(pal.muted),
                                     );
-                                    ui.add_enabled(
+                                    if ui.add_enabled(
                                         !working,
                                         egui::TextEdit::singleline(&mut self.settings.console_url)
                                             .desired_width(360.0)
                                             .hint_text("https://localhost:8443"),
-                                    );
+                                    ).changed() {
+                                        self.operator_token.clear();
+                                        self.settings.bundle_db_connections = false;
+                                        self.recheck_local_validation(project);
+                                    }
                                     ui.end_row();
 
                                     ui.label(
@@ -731,7 +759,7 @@ impl PublishDialogState {
                                         egui::TextEdit::singleline(&mut self.operator_token)
                                             .password(true)
                                             .desired_width(360.0)
-                                            .hint_text(if active_session.is_some() {
+                                            .hint_text(if local_session.is_some() {
                                                 "Optional (using signed-in session token)"
                                             } else {
                                                 "Paste operator token (not saved to disk)"
@@ -803,7 +831,7 @@ impl PublishDialogState {
                                     !working,
                                     egui::Checkbox::new(
                                         &mut self.settings.bundle_db_connections,
-                                        "Bundle DB connections with artifact (runs like local)",
+                                        "Include DB profile metadata in this local development artifact",
                                     ),
                                 )
                                 .changed()
@@ -813,7 +841,7 @@ impl PublishDialogState {
                             if self.settings.bundle_db_connections {
                                 ui.label(
                                     RichText::new(
-                                        "Private registry only: unprotects DPAPI and signs connections.json into the artifact so Windows/Linux workers run with zero manual setup.",
+                                        "The local SQLite registry will store the connection metadata. Set password_env and provide the matching secret on the worker.",
                                     )
                                     .size(11.0)
                                     .color(pal.amber_fg),
@@ -829,13 +857,13 @@ impl PublishDialogState {
                                 !working,
                                 egui::Checkbox::new(
                                     &mut self.settings.sync_local_db_bindings,
-                                    "Bind local DB connections to Docker worker (dev only)",
+                                    "Copy DB profile metadata directly to the local Docker worker",
                                 ),
                             );
                             if self.settings.sync_local_db_bindings {
                                 ui.label(
                                     RichText::new(
-                                        "Warning (dev only): copies Workspace\\Connections\\<name>.db.json into /state/connections/<name>.db.json (chmod 600) on the worker container — never to /control/artifacts/. Windows DPAPI-encrypted passwords cannot be decrypted on Linux unless password_env or plaintext worker credentials are provided.",
+                                        "The worker receives profile metadata only. Provision the password on the worker using password_env.",
                                     )
                                     .size(11.0)
                                     .color(pal.amber_fg),
@@ -1021,9 +1049,14 @@ impl PublishDialogState {
                                             .color(pal.green_fg),
                                         );
                                     }
+                                    if let Some(path) = &outcome.versioned_file {
+                                        ui.label(RichText::new(format!("Versioned design  {}", path.display()))
+                                            .size(11.0)
+                                            .color(pal.green_fg));
+                                    }
                                     ui.label(
                                         RichText::new(format!(
-                                            "Bundle: {}",
+                                            "Bundle  {}",
                                             outcome.bundle_dir.display()
                                         ))
                                         .size(11.0)
@@ -1063,6 +1096,21 @@ impl PublishDialogState {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn local_publish_cannot_reuse_another_consoles_token() {
+        let settings = PublishSettings::default();
+        let mut session = CloudSession {
+            console_url: settings.console_url.clone(),
+            ca_cert_path: String::new(), compose_file: String::new(),
+            access_token: String::new(), expires_at: None, user: Default::default(),
+        };
+        assert!(matches_session(&settings, &session));
+        for other in ["https://localhost:8999", "http://localhost:8443", "https://example.org"] {
+            session.console_url = other.into();
+            assert!(!matches_session(&settings, &session));
+        }
+    }
 
     #[test]
     fn guest_mode_blocks_local_dev_publish_but_allows_private_git() {

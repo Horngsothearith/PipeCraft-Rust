@@ -2,6 +2,7 @@
 /.env
 /.env.*
 /provision/
+/tls/
 
 # Rust build outputs and local binaries
 /target/

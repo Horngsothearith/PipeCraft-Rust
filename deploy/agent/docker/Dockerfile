@@ -56,10 +56,10 @@ USER 10001:10001
 # One-shot private services. Only the offline signer has a design in its image.
 FROM python:3.12-slim AS private-tools
 WORKDIR /app
-RUN install -d -m 0700 -o 10001 -g 10001 /state /control /console /signer /approver /ci /registry /signed /approved && \
+RUN install -d -m 0700 -o 10001 -g 10001 /state /control /console /signer /approver /ci /registry /tls /signed /approved && \
     install -d -m 0755 -o 10001 -g 10001 /pg-init && openssl version
 COPY --from=binaries /out/pipecraft-agent /usr/local/bin/
-COPY deploy/agent/docker/enterprise_private.py ./
+COPY deploy/agent/docker/enterprise_private.py tools/agent-control/private_registry.py ./
 USER 10001:10001
 ENTRYPOINT ["python", "-B", "enterprise_private.py"]
 

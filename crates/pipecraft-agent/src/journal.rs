@@ -254,6 +254,9 @@ impl Journal {
                     && sha(&read_limited(&self.sealed(store), MAX_OUTPUT)?) == self.output_sha256,
                 "prepared output no longer matches approved job"
             );
+            if release.plan.runtime == RUNTIME_DB {
+                crate::postgres::verify_bindings(store, &self.job, &release.plan.db_bindings)?;
+            }
             if let Some(api) = api {
                 api.permit(&self.job)?;
             }
@@ -286,13 +289,16 @@ impl Journal {
     }
 }
 
-pub fn recover(store: &Store, api: Option<&Control>) -> Result<()> {
+pub fn recover(store: &Store, api: Option<&Control>) -> Result<Option<Claim>> {
     let path = pending(store);
     require_local(&path)?;
     if path.try_exists()? {
-        load::<Journal>(&path)?.commit(store, api, true)?;
+        let record = load::<Journal>(&path)?;
+        let job = record.job.clone();
+        record.commit(store, api, true)?;
+        return Ok(Some(job));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn replay(store: &Store, job: &Claim) -> Result<bool> {

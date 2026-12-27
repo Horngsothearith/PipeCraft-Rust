@@ -96,6 +96,7 @@ pub struct Control {
     origin: Url,
     agent: String,
     token: Option<String>,
+    private_registry: bool,
     metrics: crate::metrics::Sampler,
     metrics_supported: AtomicBool,
 }
@@ -178,9 +179,28 @@ pub struct RegistryClient {
     token: Option<String>,
 }
 
+// CI and approval commands accept a URL argument as well as the provisioned
+// configuration. Reject misdirected package transfers before opening a socket.
+fn registry_origin(cfg: &Config, url: &str) -> Result<Url> {
+    let origin = validate_origin(url, cfg.dev_loopback)?;
+    if let Some(control) = &cfg.endpoint {
+        ensure!(
+            origin != validate_origin(control, cfg.dev_loopback)?,
+            "the private registry and control plane require separate origins"
+        );
+    }
+    if let Some(expected) = &cfg.private_registry_url {
+        ensure!(
+            origin == validate_origin(expected, cfg.dev_loopback)?,
+            "registry URL differs from provisioned registry"
+        );
+    }
+    Ok(origin)
+}
+
 impl RegistryClient {
     pub fn connect(store: &Store, origin_url: &str, identity: &str) -> Result<Self> {
-        let origin = validate_origin(origin_url, store.cfg.dev_loopback)?;
+        let origin = registry_origin(&store.cfg, origin_url)?;
         let builder;
         let mut token = None;
         if store.cfg.dev_loopback {
@@ -219,26 +239,14 @@ impl RegistryClient {
         req
     }
 
-    pub fn publish_bundle(
-        &self,
-        digest: &str,
-        project: &[u8],
-        release_bytes: &[u8],
-        connections: Option<&[u8]>,
-    ) -> Result<()> {
+    pub fn publish_bundle(&self, digest: &str, project: &[u8], release_bytes: &[u8]) -> Result<()> {
         unhex::<32>(digest)?;
         let project_str = std::str::from_utf8(project).context("project must be valid UTF-8")?;
         let release_str =
             std::str::from_utf8(release_bytes).context("release manifest must be valid UTF-8")?;
-        let conn_str = connections
-            .map(|b| std::str::from_utf8(b).context("connections must be valid UTF-8"))
-            .transpose()?;
         let mut payload = serde_json::Map::new();
         payload.insert("project".into(), json!(project_str));
         payload.insert("release".into(), json!(release_str));
-        if let Some(c) = conn_str {
-            payload.insert("connections".into(), json!(c));
-        }
         let url = self.origin.join(&format!("/releases/{digest}"))?;
         let resp = self
             .auth(self.client.post(url).json(&Value::Object(payload)))
@@ -368,6 +376,7 @@ impl Control {
             origin,
             agent: cfg.agent.clone(),
             token,
+            private_registry: cfg.uses_private_registry(),
             metrics: crate::metrics::Sampler::new(),
             metrics_supported: AtomicBool::new(true),
         };
@@ -558,7 +567,10 @@ impl Control {
     }
     pub fn finish(&self, job: &Claim, failure: Option<(&'static str, Option<&str>)>) -> Result<()> {
         if let Some((code, message)) = failure {
-            let clean = message.and_then(sanitize_error_message);
+            // A sanitizer cannot reliably identify arbitrary row values and paths.
+            let clean = message
+                .filter(|_| !self.private_registry)
+                .and_then(sanitize_error_message);
             if let Some(msg) = clean {
                 match self.transition(
                     job,
@@ -746,8 +758,28 @@ mod tests {
     }
 
     #[test]
+    fn private_transfers_cannot_override_the_provisioned_origin() {
+        let mut cfg = Config::new(
+            "ci".into(),
+            Scope {
+                tenant: "demo".into(),
+                environment: "qa".into(),
+                pool: "default".into(),
+                binding: "v1".into(),
+            },
+            Some("https://control".into()),
+            false,
+        );
+        assert!(registry_origin(&cfg, "https://CONTROL:443/").is_err());
+        cfg.private_registry_url = Some("https://registry:9444".into());
+        assert!(registry_origin(&cfg, "https://other:9444").is_err());
+        assert!(registry_origin(&cfg, "https://registry:9444/").is_ok());
+    }
+
+    #[test]
     fn sanitize_error_message_preserves_unicode_and_redacts_secrets() {
-        let msg = "[unixODBC][Driver Manager]Can't open lib 'PostgreSQL Unicode(x64)' : file not found";
+        let msg =
+            "[unixODBC][Driver Manager]Can't open lib 'PostgreSQL Unicode(x64)' : file not found";
         assert_eq!(sanitize_error_message(msg).as_deref(), Some(msg));
         assert_eq!(
             sanitize_error_message("failed for 日本語 table").as_deref(),

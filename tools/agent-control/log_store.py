@@ -1372,6 +1372,11 @@ class LogSinkManager:
                             conn.execute("BEGIN IMMEDIATE")
                         insert_entries(conn, cfg["backend"], cfg, eligible)
                         conn.commit()
+                        # HTTP requests use different threads. A custom SQLite
+                        # file must be closed by its writer, including on Windows.
+                        # Only pool the network database connections.
+                        if cfg["backend"] == "sqlite":
+                            self._close_ext_locked()
                         self._last_write_at = int(time.time())
                         self._last_error = None
                         self._last_error_at = None
@@ -1471,7 +1476,7 @@ class LogSinkManager:
             return {
                 "server_time": int(time.time()),
                 "store": "local" if store == "local" else "active",
-                "backend": "postgresql" if (self._ledger.private_mode and store == "local") else cfg["backend"],
+                "backend": "postgresql" if self._ledger.private_mode else "sqlite",
                 "target_label": active_label,
                 "fallback_used": False,
                 "error": None,

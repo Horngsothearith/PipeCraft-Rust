@@ -81,7 +81,7 @@ enum Command {
         #[arg(long)]
         registry_url: Option<String>,
     },
-    /// Publish a verified bundle privately, then register only its reference over mTLS.
+    /// Publish to a private registry. A mounted registry also registers the approved reference.
     PublishPrivate {
         #[arg(long)]
         config: PathBuf,
@@ -98,6 +98,21 @@ enum Command {
         /// Standalone Private Registry HTTPS origin (mTLS CI role, or loopback in dev mode).
         #[arg(long)]
         registry_url: Option<String>,
+    },
+    /// Verify the CI release and independent approval, then register metadata over mTLS.
+    RegisterPrivate {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        release_id: String,
+        /// Directory with project.flow.json and release.json.
+        #[arg(long)]
+        from: PathBuf,
+        /// Directory with the approver's signed approval.json.
+        #[arg(long)]
+        approval_dir: PathBuf,
     },
     /// Verify release, approval, scope and runtime without launching a runner.
     Check {
@@ -268,10 +283,10 @@ fn command() -> Result<()> {
                     let manifest = reg.fetch_file(&digest, "release.json")?;
                     store::write(&tmp.join("project.flow.json"), &project, false)?;
                     store::write(&tmp.join("release.json"), &manifest, false)?;
-                    if release::manifest_has_connections(&manifest) {
-                        let conns = reg.fetch_file(&digest, "connections.json")?;
-                        store::write(&tmp.join("connections.json"), &conns, false)?;
-                    }
+                    ensure!(
+                        !release::manifest_has_connections(&manifest),
+                        "private releases require local bindings"
+                    );
                     release::import_signed(&store, &digest, &tmp)?;
                     release::approve(&store, &digest, &release::key(&key)?, ttl_seconds)?;
                     let approval_bytes = release::read_approval_bytes(&store, &digest)?;
@@ -305,26 +320,25 @@ fn command() -> Result<()> {
             );
             let store = Store::open(&config)?;
             if let Some(reg_url) = registry_url {
+                ensure!(
+                    release_id.is_none(),
+                    "use register-private after independent approval"
+                );
                 let bundle = release::read_bundle_for_publish(&store, &digest, &from)?;
                 let reg = control::RegistryClient::connect(&store, &reg_url, "ci.pem")?;
-                reg.publish_bundle(
-                    &digest,
-                    &bundle.project,
-                    &bundle.release,
-                    bundle.connections.as_deref(),
-                )?;
+                reg.publish_bundle(&digest, &bundle.project, &bundle.release)?;
                 println!(
                     "{}",
                     serde_json::json!({
                         "published": true,
                         "digest": digest,
                         "runtime": bundle.runtime,
-                        "has_connections": bundle.connections.is_some()
+                        "has_connections": false
                     })
                 );
             } else {
-                let release_id =
-                    release_id.ok_or_else(|| anyhow::anyhow!("--release-id is required with --registry"))?;
+                let release_id = release_id
+                    .ok_or_else(|| anyhow::anyhow!("--release-id is required with --registry"))?;
                 store::id(&release_id)?;
                 let registry = registry.unwrap();
                 let client = control::Catalog::connect(&store)?;
@@ -335,6 +349,21 @@ fn command() -> Result<()> {
                     serde_json::json!({"registered":true, "digest":digest, "release_id":release_id})
                 );
             }
+        }
+        Command::RegisterPrivate {
+            config,
+            digest,
+            release_id,
+            from,
+            approval_dir,
+        } => {
+            let store = Store::open(&config)?;
+            let entry = release::reference(&store, &digest, &from, &approval_dir, &release_id)?;
+            control::Catalog::connect(&store)?.register(&entry)?;
+            println!(
+                "{}",
+                serde_json::json!({"registered":true, "digest":digest, "release_id":release_id})
+            );
         }
         Command::Check { config, digest } => {
             let store = Store::open(&config)?;

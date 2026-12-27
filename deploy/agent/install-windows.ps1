@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory)][string] $Environment,
     [Parameter(Mandatory)][string] $Pool,
     [Parameter(Mandatory)][string] $Binding,
+    [string] $PrivateRegistryUrl,
+    [switch] $AllowDb,
     [switch] $CheckOnly
 )
 Set-StrictMode -Version Latest
@@ -25,6 +27,8 @@ foreach ($file in $names) {
 }
 $arguments = @('--agent', $Agent, '--endpoint', $Endpoint, '--tenant', $Tenant,
     '--environment', $Environment, '--pool', $Pool, '--binding', $Binding)
+if ($PrivateRegistryUrl) { $arguments += @('--private-registry-url', $PrivateRegistryUrl) }
+if ($AllowDb) { $arguments += '--allow-db' }
 $exe = Join-Path $source $names[0]
 
 # Exercise the real sandbox in disposable state. No endpoint or service access.
@@ -118,7 +122,8 @@ New-Item -Path $lock -ItemType File | Out-Null
 $acl = Get-Acl -LiteralPath $lock
 Add-PipeCraftAccess $acl $identity 'Modify' 'None'
 Set-Acl -LiteralPath $lock -AclObject $acl
-foreach ($leaf in @('work', 'journal', 'sealed', 'output', 'snapshots')) {
+# The private registry service only grants reads. This is the local verified cache.
+foreach ($leaf in @('work', 'journal', 'sealed', 'output', 'snapshots', 'registry')) {
     $path = Join-Path $state $leaf
     $acl = Get-Acl -LiteralPath $path
     # AppContainer setup must explicitly set DACLs and integrity labels.

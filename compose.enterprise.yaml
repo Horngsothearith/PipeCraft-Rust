@@ -38,6 +38,8 @@ services:
       - ci-data:/ci
       - signer-data:/signer
       - approver-data:/approver
+      - registry:/registry
+      - registry-tls:/tls
 
   ledger:
     image: postgres:16-alpine
@@ -49,7 +51,11 @@ services:
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     volumes:
       - ledger-data:/var/lib/postgresql/data
-      - pg-init:/docker-entrypoint-initdb.d:ro
+      - type: volume
+        source: pg-init
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+        volume: {nocopy: true}
     depends_on:
       provision: {condition: service_completed_successfully}
     healthcheck:
@@ -98,19 +104,47 @@ services:
     depends_on:
       provision: {condition: service_completed_successfully}
 
-  approve:
-    <<: *private
-    command: [approve]
-    network_mode: none
-    volumes: [approver-data:/approver, signed:/signed:ro, approved:/approved]
+  registry:
+    <<: *safe
+    build:
+      context: .
+      dockerfile: deploy/agent/docker/Dockerfile
+      target: registry
+    restart: unless-stopped
+    networks: [private-net]
+    volumes: [registry:/registry, registry-tls:/tls:ro]
     depends_on:
-      sign: {condition: service_completed_successfully}
+      provision: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 9444), 2).close()"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
 
   publish:
     <<: *private
-    networks: [requests]
+    networks: [private-net]
     command: [publish]
-    volumes: [ci-data:/ci, approved:/approved:ro, registry:/registry]
+    volumes: [ci-data:/ci, signed:/signed:ro]
+    depends_on:
+      sign: {condition: service_completed_successfully}
+      registry: {condition: service_healthy}
+
+  approve:
+    <<: *private
+    command: [approve]
+    networks: [private-net]
+    volumes: [approver-data:/approver, approved:/approved]
+    depends_on:
+      publish: {condition: service_completed_successfully}
+
+  register:
+    <<: *private
+    networks: [requests]
+    command: [register]
+    volumes: [ci-data:/ci, signed:/signed:ro, approved:/approved:ro]
     depends_on:
       approve: {condition: service_completed_successfully}
       control: {condition: service_healthy}
@@ -119,14 +153,13 @@ services:
     <<: *control
     command: [python, -B, enterprise_control.py, seed]
     depends_on:
-      publish: {condition: service_completed_successfully}
+      register: {condition: service_completed_successfully}
 
   agent:
     extends:
       file: deploy/agent/docker/worker.yaml
       service: agent
-    networks: [requests]
-    volumes: [registry:/registry:ro]
+    networks: [requests, private-net]
     depends_on:
       seed: {condition: service_completed_successfully}
 
@@ -155,6 +188,8 @@ networks:
     internal: true
   requests:
     internal: true
+  private-net:
+    internal: true
   console-net: {}
 
 volumes:
@@ -169,3 +204,4 @@ volumes:
   signed:
   approved:
   registry:
+  registry-tls:

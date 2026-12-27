@@ -1,6 +1,8 @@
 # PipeCraft agent service
 
-Each installation runs one native supervisor and launches one isolated, short-lived runner per attempt. Windows and Linux nodes can share a control endpoint and pool. Give each node its own agent ID, mTLS identity and local state volume. Never clone a live state directory onto another node.
+Each CSV installation runs one native supervisor and launches one isolated, short-lived runner per attempt. Windows and Linux nodes can share a control endpoint and pool. Give each node its own agent ID, mTLS identity and local state volume. Never clone a live state directory onto another node.
+
+For the enterprise pilot use the [PostgreSQL controller](../../tools/agent-control/POSTGRES.md) on HTTPS port 443 and a separate [private registry](../../tools/agent-control/PRIVATE_REGISTRY.md). The examples below configure a CSV worker. For a dedicated [PostgreSQL data worker](DATABASE.md), use a separate pool and add `--allow-db` on Linux or `-AllowDb` on Windows. That adapter runs in a monitored supervisor thread and requires its own restricted service identity and database permissions.
 
 ## Docker Compose
 
@@ -17,11 +19,11 @@ The examples use illustrative IDs, an example HTTPS origin and binding revision 
 Use a distribution compatible with the built binaries. The runner needs Linux 5.13 or newer with Landlock ABI 1 or higher enabled in the active LSM list, seccomp BPF, `PR_SET_NO_NEW_PRIVS`, and `close_range(CLOSE_RANGE_CLOEXEC)`. A missing restriction fails the launch. No privileged container, kernel capabilities or relaxed seccomp profile is needed on a host that allows these operations. Service installation also needs systemd and `useradd`.
 
 ```sh
-sh deploy/agent/install-linux.sh --check target/release linux01 https://control.example.com acme prod batch v1
-sudo sh deploy/agent/install-linux.sh target/release linux01 https://control.example.com acme prod batch v1
+sh deploy/agent/install-linux.sh --check --private-registry-url https://registry.internal.example.com:9444 target/release linux01 https://control.example.com acme prod batch v1
+sudo sh deploy/agent/install-linux.sh --private-registry-url https://registry.internal.example.com:9444 target/release linux01 https://control.example.com acme prod batch v1
 ```
 
-The installer creates a dedicated `pipecraft-agent` account, installs binaries under `/opt/pipecraft-agent` and creates private state at `/var/lib/pipecraft-agent`. The service sees a read-only system and can write its state. Configuration, trust, registry and landing directories are read-only in the service mount namespace. Keep `sealed/` and `output/` on one mount so publication can use atomic rename. Because `agent.json` is bind-mounted read-only, restart `pipecraft-agent.service` after replacing `agent.json` (for example, when updating `revoked_digests`).
+The installer creates a dedicated `pipecraft-agent` account, installs binaries under `/opt/pipecraft-agent` and creates private state at `/var/lib/pipecraft-agent`. Configuration, trust, connections and input are read-only under systemd. The local registry cache must be writable. Give the worker read access only on the upstream registry. Keep `sealed/` and `output/` on one mount for atomic rename. Restart `pipecraft-agent.service` after replacing the read-only bind mount for `agent.json`.
 
 For a Docker Desktop check, copy the Linux pair to native container storage and keep state there. Windows bind mounts can give Landlock unstable inode identities and cause permission failures. This command tests the pair from the current directory without a network or an installed service.
 
@@ -42,6 +44,7 @@ $node = @{
     Binaries = '.\target\release'
     Agent = 'win01'
     Endpoint = 'https://control.example.com'
+    PrivateRegistryUrl = 'https://registry.internal.example.com:9444'
     Tenant = 'acme'
     Environment = 'prod'
     Pool = 'batch'
@@ -59,7 +62,7 @@ The preflight runs under the invoking account. Qualify the actual service identi
 
 1. Register the node, its scope and the generated `volume.id` with the intended control deployment. Use an HTTPS origin without a path, query or embedded credentials.
 2. Place the control CA certificate in `trust/ca.pem`, and the node certificate chain and private key in `trust/client.pem`. Keep each file under 64 KiB. Restrict them to administrators and the service account. Use mode 0600 owned by `pipecraft-agent` on Linux. On Windows copy the files into the protected directory so they inherit its ACL.
-3. Place the two distinct raw Ed25519 public keys in `trust/release.pub` and `trust/approval.pub`. Keep both signing private keys off the worker. Stage the approved registry content and input data before queuing the corresponding work. Run staging commands on Linux as `pipecraft-agent` outside systemd so private files remain readable by the service.
+3. Place the two distinct raw Ed25519 public keys in `trust/release.pub` and `trust/approval.pub`. Keep both signing private keys off the worker. Include the registry CA in the trust bundle and enroll the worker certificate in the registry for the same scope and binding. Each new attempt retrieves its approved release by digest. Stage any local inputs before queuing work. Run staging commands on Linux as `pipecraft-agent` outside systemd so private files remain readable by the service.
 4. Enable the service, dispatch a signed test release and verify its output and receipt. A running service alone does not prove enrollment, mutual TLS or runner isolation.
 
 ```sh

@@ -448,7 +448,8 @@ class ControlCenterService:
         control.check(not self.ledger.private_mode, "not_found", 404)
         with self._open_readonly_or_tick() as (db, now):
             rows = db.execute("SELECT * FROM artifacts ORDER BY created_at DESC, digest").fetchall()
-            return {"server_time": int(now), "artifacts": [control.safe_artifact_row(r) for r in rows]}
+            return {"server_time": int(now), "private_registry": False,
+                    "artifacts": [control.safe_artifact_row(r) for r in rows]}
 
     def get_artifact(self, digest):
         control.check(not self.ledger.private_mode, "not_found", 404)
@@ -1149,6 +1150,12 @@ class ControlCenterService:
                 cfg = {}
         except ValueError:
             cfg = {}
+        if self.ledger.private_mode:
+            # Also protect older rows written before private sync was restricted.
+            cfg = {k: v for k, v in cfg.items() if k in ("publish_defaults", "preferences")}
+            if isinstance(cfg.get("publish_defaults"), dict):
+                cfg["publish_defaults"].update(pair_local_keys=False, sync_local_db_bindings=False,
+                                               bundle_db_connections=False)
         return {
             "version": int(row["version"]),
             "updated_by": row["updated_by"],
@@ -1165,7 +1172,7 @@ class ControlCenterService:
             "os": "any",
             "ttl_days": 30,
             "enqueue_now": False,
-            "pair_local_keys": True,
+            "pair_local_keys": not self.ledger.private_mode,
             "sync_local_db_bindings": False,
             "bundle_db_connections": False,
         }
@@ -1199,6 +1206,7 @@ class ControlCenterService:
             personal = self._read_config_layer(db, f"user:{principal['username']}")
         effective = self._merge_studio_configs(principal, shared["config"], personal["config"])
         return {
+            "private_registry": self.ledger.private_mode,
             "server_time": int(now),
             "user": principal,
             "shared": shared,
@@ -1213,6 +1221,15 @@ class ControlCenterService:
         scope = body.get("scope", "personal")
         control.check(scope in ("shared", "personal"), "invalid_scope")
         normalized = control.validate_studio_config(body.get("config", {}))
+        if self.ledger.private_mode:
+            defaults = normalized.get("publish_defaults", {})
+            control.check(not (normalized.get("contexts") or normalized.get("connections")
+                               or defaults.get("sync_local_db_bindings") or defaults.get("bundle_db_connections")),
+                          "private_bindings_required", 403)
+            normalized.pop("contexts", None)
+            normalized.pop("connections", None)
+            if defaults:
+                defaults["pair_local_keys"] = False
         base_version = body.get("base_version")
         if base_version is not None:
             base_version = control.number(base_version, 0, 1_000_000_000)
@@ -1680,11 +1697,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             attrs.append("Max-Age=0")
         return ("Set-Cookie", "; ".join(attrs))
 
-    def _read_json(self):
+    def _body_length(self):
+        control.check(len(self.headers.get_all("Content-Length", [])) <= 1
+                      and self.headers.get("Transfer-Encoding") is None, "invalid_request")
         length = self.headers.get("Content-Length", "0")
-        control.check(length.isdigit() and len(length) <= 8, "invalid_request")
+        control.check(length.isascii() and length.isdigit() and len(length) <= 8, "invalid_request")
         size = int(length)
         control.check(size <= MAX_ADMIN_BODY, "too_large", 413)
+        return size
+
+    def _read_json(self):
+        size = self._body_length()
         raw = self.rfile.read(size) if size else b"{}"
         control.check(len(raw) == size or size == 0, "invalid_request")
         if size > 0:
@@ -1867,6 +1890,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             )
 
         if svc.ledger.private_mode and (path == "/api/artifacts" or path.startswith("/api/artifacts/")):
+            # Discard a bounded body without parsing or persisting it. Closing
+            # TLS with unread records can hide the refusal behind a TCP reset.
+            if self.command == "POST":
+                remaining = self._body_length()
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 16384))
+                    control.check(chunk, "invalid_request")
+                    remaining -= len(chunk)
             raise control.Error(404, "not_found")
         if self.command == "GET":
             if path == "/api/studio/config":

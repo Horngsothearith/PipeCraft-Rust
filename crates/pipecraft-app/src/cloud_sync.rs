@@ -9,6 +9,7 @@ use crate::publish::{
     save_settings,
 };
 use ahash::AHashSet;
+use pipecraft_app::design::private_setting;
 use pipecraft_core::{
     context,
     database::{protect_local_secret, unprotect_local_secret, DbProfile, PROVIDERS},
@@ -31,8 +32,6 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const ACCOUNT_DPAPI_ENTROPY: &[u8] = b"PipeCraft.StudioAccount.v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccountSettings {
@@ -157,12 +156,6 @@ pub struct PublishDefaultsConfig {
     pub ttl_days: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enqueue_now: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pair_local_keys: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync_local_db_bindings: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bundle_db_connections: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -230,6 +223,11 @@ pub struct ConfigLayer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteConfigSnapshot {
     #[serde(default)]
+    private_registry: Option<bool>,
+    // Set only after validating the actual request origin and response.
+    #[serde(skip)]
+    pub allows_local_data: bool,
+    #[serde(default)]
     pub server_time: u64,
     #[serde(default)]
     pub user: UserProfile,
@@ -257,8 +255,8 @@ impl Default for SyncSelection {
     fn default() -> Self {
         Self {
             publish_defaults: true,
-            contexts: true,
-            connections: true,
+            contexts: false,
+            connections: false,
             preferences: true,
         }
     }
@@ -350,9 +348,23 @@ pub fn save_account_settings(
     Ok(())
 }
 
+fn session_entropy(settings: &AccountSettings) -> Option<Vec<u8>> {
+    // A remembered login is valid only for the console and trust source
+    // selected during sign-in. Old unbound tokens require a fresh login.
+    let url = validate_console_url(&settings.console_url).ok()?;
+    let ca = settings.ca_cert_path.trim();
+    let compose = if ca.is_empty() && crate::publish::dev_console(url.as_str()).is_ok() {
+        settings.compose_file.trim()
+    } else {
+        ""
+    };
+    serde_json::to_vec(&("PipeCraft.StudioAccount.v2", url.as_str(), ca, compose)).ok()
+}
+
 pub fn save_session_token(settings: &mut AccountSettings, token: &str) {
     if settings.remember_session && !token.is_empty() {
-        settings.protected_token = protect_local_secret(token, ACCOUNT_DPAPI_ENTROPY).unwrap_or_default();
+        settings.protected_token = session_entropy(settings)
+            .and_then(|entropy| protect_local_secret(token, &entropy)).unwrap_or_default();
     } else {
         settings.protected_token.clear();
     }
@@ -362,7 +374,7 @@ pub fn load_session_token(settings: &AccountSettings) -> Option<String> {
     if !settings.remember_session || settings.protected_token.trim().is_empty() {
         return None;
     }
-    unprotect_local_secret(&settings.protected_token, ACCOUNT_DPAPI_ENTROPY)
+    unprotect_local_secret(&settings.protected_token, &session_entropy(settings)?)
 }
 
 pub fn validate_console_url(raw: &str) -> Result<reqwest::Url, String> {
@@ -614,6 +626,20 @@ pub fn logout(workspace: &Workspace, session: &CloudSession) {
     }
 }
 
+fn checked_snapshot(base_url: &str, text: &str) -> Result<RemoteConfigSnapshot, String> {
+    let mut snap = serde_json::from_str::<RemoteConfigSnapshot>(text)
+        .map_err(|e| format!("Invalid config response. {e}"))?;
+    snap.allows_local_data = crate::publish::dev_console(base_url).is_ok()
+        && snap.private_registry == Some(false);
+    if !snap.allows_local_data {
+        for cfg in [&mut snap.shared.config, &mut snap.personal.config, &mut snap.effective] {
+            cfg.contexts = None;
+            cfg.connections = None;
+        }
+    }
+    Ok(snap)
+}
+
 pub fn fetch_remote_config(
     workspace: &Workspace,
     session: &CloudSession,
@@ -624,9 +650,17 @@ pub fn fetch_remote_config(
         &session.ca_cert_path,
         &session.compose_file,
     )?;
+    read_remote_config(&client, &base_url, &session.access_token)
+}
+
+fn read_remote_config(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    token: &str,
+) -> Result<RemoteConfigSnapshot, String> {
     let resp = client
         .get(format!("{base_url}/api/studio/config"))
-        .bearer_auth(&session.access_token)
+        .bearer_auth(token)
         .send()
         .map_err(|e| format!("Could not fetch config: {}", format_error_chain(&e)))?;
     let status = resp.status();
@@ -634,8 +668,7 @@ pub fn fetch_remote_config(
     if !status.is_success() {
         return Err(api_error_message(status, &text));
     }
-    serde_json::from_str::<RemoteConfigSnapshot>(&text)
-        .map_err(|e| format!("Invalid config payload: {e}"))
+    checked_snapshot(base_url, &text)
 }
 
 pub fn push_remote_config(
@@ -651,6 +684,15 @@ pub fn push_remote_config(
         &session.ca_cert_path,
         &session.compose_file,
     )?;
+    if config.contexts.is_some() || config.connections.is_some() {
+        // Recheck the current console, even if a previous refresh allowed
+        // development-only data. A local port could now serve a different stack.
+        if crate::publish::dev_console(&base_url).is_err()
+            || !read_remote_config(&client, &base_url, &session.access_token)?.allows_local_data
+        {
+            return Err("Contexts and DB profiles require a verified local SQLite console.".into());
+        }
+    }
     let mut body = json!({
         "scope": scope.as_str(),
         "config": config,
@@ -669,8 +711,7 @@ pub fn push_remote_config(
     if !status.is_success() {
         return Err(api_error_message(status, &text));
     }
-    serde_json::from_str::<RemoteConfigSnapshot>(&text)
-        .map_err(|e| format!("Invalid config response: {e}"))
+    checked_snapshot(&base_url, &text)
 }
 
 pub fn collect_local_config(
@@ -690,9 +731,6 @@ pub fn collect_local_config(
             os: Some(s.os),
             ttl_days: Some(s.ttl_days.clamp(1, 365)),
             enqueue_now: Some(s.enqueue_now),
-            pair_local_keys: Some(s.pair_local_keys),
-            sync_local_db_bindings: Some(s.sync_local_db_bindings),
-            bundle_db_connections: Some(s.bundle_db_connections),
         });
     }
 
@@ -700,6 +738,9 @@ pub fn collect_local_config(
         let mut map = BTreeMap::new();
         for name in workspace.list_contexts().map_err(|e| e.to_string())? {
             let body = workspace.open_context(&name).map_err(|e| e.to_string())?;
+            if body.lines().any(private_setting) {
+                return Err("A reusable context contains a path or possible credential. Deselect contexts or remove the sensitive value.".into());
+            }
             map.insert(name, body);
         }
         cfg.contexts = Some(map);
@@ -709,6 +750,10 @@ pub fn collect_local_config(
         let mut profiles = Vec::new();
         for name in workspace.list_connections().map_err(|e| e.to_string())? {
             let p = workspace.open_connection(&name).map_err(|e| e.to_string())?;
+            // Free-form driver parameters can themselves contain credentials.
+            if [&p.driver, &p.host, &p.database, &p.username, &p.extra].iter().any(|v| private_setting(v)) {
+                return Err("A DB profile contains a path or possible credential. Deselect DB profiles or remove the sensitive value.".into());
+            }
             // Never include plain_password or protected_password in synced config.
             profiles.push(SyncedDbProfile {
                 name,
@@ -776,21 +821,12 @@ pub fn apply_remote_config(
             if let Some(v) = pd.enqueue_now {
                 local.enqueue_now = v;
             }
-            if let Some(v) = pd.pair_local_keys {
-                local.pair_local_keys = v;
-            }
-            if let Some(v) = pd.sync_local_db_bindings {
-                local.sync_local_db_bindings = v;
-            }
-            if let Some(v) = pd.bundle_db_connections {
-                local.bundle_db_connections = v;
-            }
             save_settings(workspace, &local)?;
             report.publish_updated = true;
         }
     }
 
-    if selection.contexts {
+    if selection.contexts && remote.allows_local_data {
         if let Some(ref ctxs) = eff.contexts {
             for (name, body) in ctxs {
                 check_name(name).map_err(|e| format!("Invalid context name '{name}': {e}"))?;
@@ -804,7 +840,7 @@ pub fn apply_remote_config(
         }
     }
 
-    if selection.connections {
+    if selection.connections && remote.allows_local_data {
         if let Some(ref conns) = eff.connections {
             for synced in conns {
                 check_name(&synced.name)
@@ -832,13 +868,22 @@ pub fn apply_remote_config(
                     extra: synced.extra.clone(),
                     plain_password: String::new(),
                 };
-                if synced.password_env.trim().is_empty() {
-                    if let Some(prev) = existing {
-                        if !prev.plain_password.is_empty() || !prev.protected_password.is_empty() {
-                            profile.plain_password = prev.plain_password;
-                            profile.protected_password = prev.protected_password;
-                            report.connections_preserved_passwords.push(synced.name.clone());
+                if let Some(prev) = existing {
+                    if !prev.plain_password.is_empty() || !prev.protected_password.is_empty() {
+                        // Never rebind a saved local password to a different server,
+                        // or silently erase it while applying a metadata-only update.
+                        if prev.provider != profile.provider || prev.driver != profile.driver
+                            || prev.host != profile.host || prev.port != profile.port
+                            || prev.database != profile.database || prev.username != profile.username
+                            || prev.use_tls != profile.use_tls || prev.extra != profile.extra
+                            || prev.integrated_auth != profile.integrated_auth
+                            || prev.password_env != profile.password_env
+                        {
+                            return Err("A synced profile conflicts with a saved local password. Review the connection locally before syncing.".into());
                         }
+                        profile.plain_password = prev.plain_password;
+                        profile.protected_password = prev.protected_password;
+                        report.connections_preserved_passwords.push(synced.name.clone());
                     }
                 }
                 workspace
@@ -908,6 +953,65 @@ mod tests {
         (dir, ws)
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn remembered_session_is_bound_to_origin_and_trust_source() {
+        let mut settings = AccountSettings { remember_session: true, ..Default::default() };
+        save_session_token(&mut settings, "session-value");
+        assert_eq!(load_session_token(&settings).as_deref(), Some("session-value"));
+        settings.ca_cert_path = "another-ca.pem".into();
+        assert!(load_session_token(&settings).is_none());
+        settings.ca_cert_path.clear();
+        settings.console_url = "https://example.org".into();
+        assert!(load_session_token(&settings).is_none());
+    }
+
+    #[test]
+    fn only_explicit_local_sqlite_responses_can_supply_contexts_or_bindings() {
+        let body = r#"{"private_registry":false,"effective":{"contexts":{"demo":"k=v"},"connections":[]}}"#;
+        let local = checked_snapshot("https://localhost:8443", body).unwrap();
+        assert!(local.allows_local_data && local.effective.contexts.is_some());
+        let external = checked_snapshot("https://example.org", body).unwrap();
+        assert!(!external.allows_local_data);
+        assert!(external.effective.contexts.is_none() && external.effective.connections.is_none());
+    }
+
+    #[test]
+    fn enterprise_or_unknown_console_never_receives_a_private_config_post() {
+        use std::{io::{BufReader, BufRead}, net::TcpListener};
+        let (dir, ws) = temp_workspace("mode-probe");
+        let config = StudioSyncConfig {
+            contexts: Some(BTreeMap::from([("demo".into(), "marker=DO_NOT_UPLOAD".into())])),
+            ..Default::default()
+        };
+        for body in [r#"{"private_registry":true}"#, "{}"] {
+            let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let session = CloudSession {
+                console_url: format!("http://{}", socket.local_addr().unwrap()),
+                ca_cert_path: String::new(), compose_file: String::new(),
+                access_token: "synthetic-session".into(), expires_at: None,
+                user: Default::default()
+            };
+            let probe = std::thread::spawn(move || {
+                let (mut stream, _) = socket.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut req).unwrap(), 0);
+                }
+                assert!(req.starts_with("GET /api/studio/config "));
+                assert!(!req.contains("DO_NOT_UPLOAD"));
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+            });
+            let err = push_remote_config(&ws, &session, ConfigScope::Personal, None, &config).unwrap_err();
+            probe.join().unwrap();
+            assert!(err.contains("verified local SQLite"), "{err}");
+        }
+        drop(ws);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn validates_console_urls() {
         assert!(validate_console_url("https://control.example.com:8443").is_ok());
@@ -946,7 +1050,10 @@ mod tests {
         ws.save_connection(&conn, true).unwrap();
         ws.save_context("defaults", "region=apac\n", true).unwrap();
 
-        let collected = collect_local_config(&ws, true, SyncSelection::default()).unwrap();
+        let default_config = collect_local_config(&ws, true, SyncSelection::default()).unwrap();
+        assert!(default_config.contexts.is_none() && default_config.connections.is_none());
+        let selection = SyncSelection { contexts: true, connections: true, ..Default::default() };
+        let collected = collect_local_config(&ws, true, selection).unwrap();
         let encoded = serde_json::to_string(&collected).unwrap();
         assert!(!encoded.contains("super-secret-password"));
         assert!(!encoded.contains("protectedPassword"));
@@ -988,6 +1095,7 @@ mod tests {
         contexts.insert("team".into(), "env=prod\n".into());
         let remote = RemoteConfigSnapshot {
             server_time: 100,
+            allows_local_data: true,
             effective: StudioSyncConfig {
                 publish_defaults: Some(PublishDefaultsConfig {
                     tenant: Some("acme".into()),
@@ -997,15 +1105,12 @@ mod tests {
                     os: Some("linux".into()),
                     ttl_days: Some(14),
                     enqueue_now: Some(false),
-                    pair_local_keys: Some(false),
-                    sync_local_db_bindings: Some(false),
-                    bundle_db_connections: Some(false),
                 }),
                 contexts: Some(contexts),
                 connections: Some(vec![SyncedDbProfile {
                     name: "orders_pg".into(),
                     provider: "PostgreSQL".into(),
-                    host: "new-host.internal".into(),
+                    host: "old-host".into(),
                     port: "5432".into(),
                     database: "orders".into(),
                     username: "writer".into(),
@@ -1024,7 +1129,8 @@ mod tests {
             ..Default::default()
         };
 
-        let report = apply_remote_config(&ws, &remote, SyncSelection::default()).unwrap();
+        let selection = SyncSelection { contexts: true, connections: true, ..Default::default() };
+        let report = apply_remote_config(&ws, &remote, selection).unwrap();
         assert!(report.publish_updated);
         assert_eq!(report.contexts_synced, vec!["team"]);
         assert_eq!(report.connections_synced, vec!["orders_pg"]);
@@ -1039,11 +1145,20 @@ mod tests {
         assert_eq!(updated_settings.provision_dir, r"C:\local\prov");
 
         let reloaded_conn = ws.open_connection("orders_pg").unwrap();
-        assert_eq!(reloaded_conn.host, "new-host.internal");
+        assert_eq!(reloaded_conn.host, "old-host");
         #[cfg(windows)]
         {
             assert_eq!(report.connections_preserved_passwords, vec!["orders_pg"]);
             assert_eq!(reloaded_conn.plain_password, "keep-my-local-password");
+        }
+        #[cfg(windows)]
+        {
+            let mut changed = remote.clone();
+            changed.effective.connections.as_mut().unwrap()[0].host = "new-host.internal".into();
+            assert!(apply_remote_config(&ws, &changed, selection).is_err());
+            let unchanged = ws.open_connection("orders_pg").unwrap();
+            assert_eq!(unchanged.host, "old-host");
+            assert_eq!(unchanged.plain_password, "keep-my-local-password");
         }
         assert_eq!(ws.open_context("team").unwrap(), "env=prod\n");
         assert!(ws.read_saved().contains("map"));

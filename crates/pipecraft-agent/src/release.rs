@@ -166,6 +166,10 @@ fn read_release(state: &Store, digest: &str, dir: &Path) -> Result<(Release, Sig
     verify("release", &signed, &state.trust("release.pub", 32)?)?;
     let record = &signed.record;
     ensure!(
+        !state.cfg.uses_private_registry() || record.connections_sha256.is_none(),
+        "private releases require local bindings"
+    );
+    ensure!(
         matches!(record.runtime.as_str(), RUNTIME | RUNTIME_DB) && record.digest == digest,
         "wrong release or runtime"
     );
@@ -186,7 +190,10 @@ fn read_release(state: &Store, digest: &str, dir: &Path) -> Result<(Release, Sig
     let has_connections = if let Some(expected_sha) = &record.connections_sha256 {
         unhex::<32>(expected_sha)?;
         let conn_bytes = read_limited(&dir.join("connections.json"), 256 * 1024)?;
-        ensure!(sha(&conn_bytes) == *expected_sha, "connections digest mismatch");
+        ensure!(
+            sha(&conn_bytes) == *expected_sha,
+            "connections digest mismatch"
+        );
         true
     } else {
         false
@@ -307,6 +314,10 @@ pub fn manifest_has_connections(bytes: &[u8]) -> bool {
 pub fn import_signed(state: &Store, digest: &str, source: &Path) -> Result<()> {
     let dir = registry(state, digest)?;
     let (release, signed) = read_release(state, digest, &absolute(source)?)?;
+    ensure!(
+        !release.has_connections,
+        "approve a design with local bindings only"
+    );
     mkdir(&dir)?;
     persist_release(&dir, &release.project, &signed)
 }
@@ -325,7 +336,6 @@ pub struct Reference<'a> {
 pub struct BundleBytes {
     pub project: Vec<u8>,
     pub release: Vec<u8>,
-    pub connections: Option<Vec<u8>>,
     pub runtime: String,
 }
 
@@ -336,15 +346,13 @@ pub fn read_bundle_for_publish(state: &Store, digest: &str, source: &Path) -> Re
     let source = absolute(source)?;
     let (release, signed) = read_release(state, digest, &source)?;
     let release_bytes = serde_json::to_vec_pretty(&signed)?;
-    let connections = if release.has_connections {
-        Some(read_limited(&source.join("connections.json"), 256 * 1024)?)
-    } else {
-        None
-    };
+    ensure!(
+        !release.has_connections,
+        "private releases require local bindings"
+    );
     Ok(BundleBytes {
         project: release.project,
         release: release_bytes,
-        connections,
         runtime: release.plan.runtime,
     })
 }
@@ -354,6 +362,37 @@ pub fn read_approval_bytes(state: &Store, digest: &str) -> Result<Vec<u8>> {
     let dir = registry(state, digest)?;
     let approval = read_approval(state, digest, &state.cfg.scope.binding, &dir)?;
     Ok(serde_json::to_vec_pretty(&approval)?)
+}
+
+/// A separately authenticated approver returns just the signed policy to CI.
+pub fn reference<'a>(
+    state: &'a Store,
+    digest: &'a str,
+    source: &Path,
+    approval_dir: &Path,
+    release_id: &'a str,
+) -> Result<Reference<'a>> {
+    id(release_id)?;
+    registry(state, digest)?;
+    let (release, _) = read_release(state, digest, &absolute(source)?)?;
+    ensure!(
+        !release.has_connections,
+        "private releases require local bindings"
+    );
+    let approval = read_approval(
+        state,
+        digest,
+        &state.cfg.scope.binding,
+        &absolute(approval_dir)?,
+    )?;
+    Ok(Reference {
+        scope: &state.cfg.scope,
+        release_id,
+        digest,
+        runtime: release.plan.runtime,
+        issued: approval.record.issued,
+        expires: approval.record.expires,
+    })
 }
 
 /// Write into a dedicated private registry root per deployment scope and
@@ -370,21 +409,13 @@ pub fn publish<'a>(
     let source = absolute(source)?;
     let (release, signed) = read_release(state, digest, &source)?;
     let approval = read_approval(state, digest, &state.cfg.scope.binding, &source)?;
+    ensure!(
+        !release.has_connections,
+        "private releases require local bindings"
+    );
     let dir = absolute(root)?.join(digest);
     mkdir(&dir)?;
     persist_release(&dir, &release.project, &signed)?;
-    if release.has_connections {
-        let conn_bytes = read_limited(&source.join("connections.json"), 256 * 1024)?;
-        let target = dir.join("connections.json");
-        if target.try_exists()? {
-            ensure!(
-                read_limited(&target, 256 * 1024)? == conn_bytes,
-                "immutable release conflict"
-            );
-        } else {
-            write(&target, &conn_bytes, false)?;
-        }
-    }
     let path = dir.join("approval.json");
     if path.try_exists()? {
         let previous: Signed<Approval> = load(&path)?;
@@ -469,6 +500,20 @@ mod tests {
         assert_eq!(checked.plan.runtime, RUNTIME_DB);
         assert_eq!(checked.plan.db_bindings, ["alpha_pg", "zeta_pg"]);
         assert_eq!(checked.plan.output, "db:alpha_pg/public.dst");
+
+        // The signed policy is handed back to CI separately. A valid policy
+        // for a different digest cannot authorize this release.
+        let csv_dir = registry(&store, &csv_digest)?;
+        let db_dir = registry(&store, &db_digest)?;
+        assert!(reference(&store, &csv_digest, &csv_dir, &csv_dir, "orders").is_err());
+        assert!(reference(&store, &csv_digest, &csv_dir, &db_dir, "orders").is_err());
+        let entry = reference(&store, &db_digest, &db_dir, &db_dir, "sync")?;
+        let metadata = serde_json::to_value(entry)?;
+        assert_eq!(metadata.as_object().unwrap().len(), 9);
+        assert_eq!(metadata["digest"], db_digest);
+        assert_eq!(metadata["runtime"], RUNTIME_DB);
+        assert_eq!(metadata["release_id"], "sync");
+        assert!(metadata.get("db_bindings").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

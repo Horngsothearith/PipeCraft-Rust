@@ -1,15 +1,14 @@
 """PostgreSQL storage for the single-writer pilot. Loaded only for @DSN_FILE."""
 
 from contextlib import contextmanager
-import json
 import re
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 WRITER_LOCK = int.from_bytes(b"pcledger", "big")
 
 
-class LedgerError(Exception):
+class LedgerError(RuntimeError):
     """Only fixed error codes may cross the control API boundary."""
 
 
@@ -22,10 +21,13 @@ class Connection:
     def execute(self, statement, params=()):
         # Shared ledger SQL uses ? only as a positional placeholder. Values
         # always go to the driver separately, including literal '%' and '?'.
+        # Raw cursors used by the log store expect the driver's default
+        # tuples. Only ledger queries need named rows and an implicit rowid.
+        cursor = self.connection.cursor(row_factory=_rows)
         if params:
             statement = statement.replace("%", "%%").replace("?", "%s")
-            return self.connection.execute(statement, params)
-        return self.connection.execute(statement)
+            return cursor.execute(statement, params)
+        return cursor.execute(statement)
 
 
 def _schema(common, private):
@@ -43,7 +45,7 @@ def _schema(common, private):
         if sql.startswith("CREATE TABLE events ("):
             sql = sql.replace("seq BIGINT PRIMARY KEY",
                               "seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
-        if sql.startswith("CREATE TABLE activity_logs ("):
+        if sql.startswith(("CREATE TABLE activity_logs (", "CREATE TABLE IF NOT EXISTS activity_logs (")):
             sql = sql.replace("id BIGINT PRIMARY KEY",
                               "id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
         if sql.startswith("CREATE TABLE runs ("):
@@ -71,7 +73,7 @@ def _connect(psycopg, secret):
             raise LedgerError("invalid_postgres_config")
     except (OSError, ValueError, psycopg.Error):
         raise LedgerError("invalid_postgres_config") from None
-    return psycopg.connect(dsn, row_factory=_rows, connect_timeout=5,
+    return psycopg.connect(dsn, connect_timeout=5,
                            application_name="pipecraft-control", client_encoding="UTF8")
 
 
@@ -103,84 +105,35 @@ def _initialize(db, common, private, create):
     elif db.execute("SELECT to_regclass('pipecraft.ledger_schema') AS metadata").fetchone()["metadata"] is None:
         raise LedgerError("unexpected_database")
     versions = db.execute("SELECT version FROM ledger_schema").fetchall()
-    if versions == [{"version": 1}]:
-        for stmt in (
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS cpu_pct_x10 BIGINT CHECK(cpu_pct_x10 IS NULL OR cpu_pct_x10 BETWEEN 0 AND 1000)",
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS ram_used_mb BIGINT CHECK(ram_used_mb IS NULL OR ram_used_mb >= 0)",
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS ram_total_mb BIGINT CHECK(ram_total_mb IS NULL OR ram_total_mb > 0)",
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS load_1m_x100 BIGINT CHECK(load_1m_x100 IS NULL OR load_1m_x100 >= 0)",
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS cpu_cores BIGINT CHECK(cpu_cores IS NULL OR cpu_cores BETWEEN 1 AND 4096)",
-            "ALTER TABLE agents ADD COLUMN IF NOT EXISTS metrics_at DOUBLE PRECISION",
-        ):
-            db.execute(stmt)
-        db.execute("UPDATE ledger_schema SET version=2")
-        versions = [{"version": 2}]
-    if versions == [{"version": 2}]:
-        for stmt in (
-            """CREATE TABLE IF NOT EXISTS system_settings (
-                setting_key TEXT PRIMARY KEY,
-                version BIGINT NOT NULL DEFAULT 1,
-                value_json TEXT NOT NULL DEFAULT '{}',
-                updated_by TEXT NOT NULL DEFAULT '',
-                updated_at BIGINT NOT NULL
-            )""",
-            """CREATE TABLE IF NOT EXISTS system_secrets (
-                secret_key TEXT PRIMARY KEY,
-                secret_value TEXT NOT NULL DEFAULT '',
-                updated_by TEXT NOT NULL DEFAULT '',
-                updated_at BIGINT NOT NULL
-            )""",
-            """CREATE TABLE IF NOT EXISTS activity_logs (
-                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                at BIGINT NOT NULL,
-                at_ms BIGINT NOT NULL,
-                level TEXT NOT NULL DEFAULT 'info' CHECK(level IN ('info','warn','error')),
-                source TEXT NOT NULL DEFAULT 'control_center',
-                category TEXT NOT NULL DEFAULT 'system',
-                action TEXT NOT NULL,
-                actor TEXT,
-                actor_role TEXT,
-                method TEXT,
-                path TEXT,
-                status_code BIGINT,
-                duration_ms BIGINT,
-                client_ip TEXT,
-                run_id TEXT,
-                agent TEXT,
-                schedule_id TEXT,
-                resource TEXT,
-                error_code TEXT,
-                message TEXT,
-                details_json TEXT
-            )""",
-            "CREATE INDEX IF NOT EXISTS activity_logs_at ON activity_logs(at DESC, id DESC)",
-            "CREATE INDEX IF NOT EXISTS activity_logs_cat_at ON activity_logs(category, at DESC)",
-            "CREATE INDEX IF NOT EXISTS activity_logs_action_at ON activity_logs(action, at DESC)",
-            "CREATE INDEX IF NOT EXISTS activity_logs_actor_at ON activity_logs(actor, at DESC)",
-            "CREATE INDEX IF NOT EXISTS activity_logs_run ON activity_logs(run_id)",
-            "CREATE INDEX IF NOT EXISTS activity_logs_agent ON activity_logs(agent)",
-        ):
-            db.execute(stmt)
-        admin_perms = json.dumps([
-            "overview:read",
-            "runs:write",
-            "jobs:write",
-            "schedules:write",
-            "artifacts:write",
-            "agents:write",
-            "studio:sync_read",
-            "studio:sync_write",
-            "users:manage",
-            "logging:manage",
-        ], separators=(",", ":"))
-        db.execute(
-            "UPDATE roles SET permissions_json=? WHERE role_id='admin' AND is_system=1",
-            (admin_perms,),
-        )
-        db.execute("UPDATE ledger_schema SET version=?", (SCHEMA_VERSION,))
-        versions = db.execute("SELECT version FROM ledger_schema").fetchall()
-    if versions != [{"version": SCHEMA_VERSION}]:
+    if len(versions) != 1:
         raise LedgerError("unsupported_database")
+    version = versions[0]["version"]
+    if version in (1, 2, 3):
+        _upgrade(db)
+        db.execute("UPDATE ledger_schema SET version=?", (SCHEMA_VERSION,))
+    elif version != SCHEMA_VERSION:
+        raise LedgerError("unsupported_database")
+
+
+def _upgrade(db):
+    # The original PostgreSQL v1 predates roles and run diagnostics. Some
+    # deployments got those tables on fresh creation without a version bump.
+    # Apply the additive migrations in dependency order, even for those with
+    # telemetry or logging already installed. The writer lock protects DDL,
+    # role seeding and the version marker in one rollback-safe transaction.
+    from control import (MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10, MIGRATE_V10_TO_V11,
+                         MIGRATE_V11_TO_V12, seed_default_roles)
+
+    migrations = (*MIGRATE_V8_TO_V9, *MIGRATE_V9_TO_V10, *MIGRATE_V10_TO_V11, *MIGRATE_V11_TO_V12)
+    for sql in _schema(";".join(migrations), ""):
+        if sql.startswith("ALTER TABLE "):
+            sql = sql.replace(" ADD COLUMN ", " ADD COLUMN IF NOT EXISTS ", 1)
+        db.execute(sql)
+    seed_default_roles(db, _server_time(db))
+
+
+def _server_time(db):
+    return db.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now").fetchone()["now"]
 
 
 @contextmanager
@@ -193,8 +146,12 @@ def transaction(secret, common, private, *, create):
         with _connect(psycopg, secret) as conn:
             db = Connection(conn)
             _initialize(db, common, private, create)
-            now = db.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now").fetchone()
-            yield db, now["now"]
+            yield db, _server_time(db)
+            # A helper may catch a driver error and return normally. PostgreSQL
+            # would then treat COMMIT as ROLLBACK. Never acknowledge a permit
+            # or other transition when the transaction has already aborted.
+            if conn.info.transaction_status != psycopg.pq.TransactionStatus.INTRANS:
+                raise LedgerError("postgres_unavailable")
             # psycopg commits on clean exit, rolls back on any exception, and
             # closes the connection before the caller can acknowledge a grant.
     except psycopg.Error:

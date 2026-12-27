@@ -36,10 +36,13 @@ fn stopped(stop: &AtomicBool) -> bool {
 
 fn ensure_release(store: &Store, job: &Claim, api: Option<&Control>) -> Result<release::Release> {
     ensure!(job.binding == store.cfg.scope.binding, "binding mismatch");
+    let private = store.cfg.uses_private_registry();
+    if private {
+        ensure!(job.runtime.as_deref() == Some(store.cfg.runtimes()[0]), "wrong pool");
+    }
     if let Some(root) = &store.cfg.private_registry {
         // Re-read the independently signed approval on every new attempt. A
         // missing mount must never cause a fetch from the control plane or cache.
-        ensure!(job.runtime.as_deref() == Some(store.cfg.runtimes()[0]), "wrong pool");
         release::install(store, &job.digest, &root.join(&job.digest))?;
     } else if let Some(reg_url) = &store.cfg.private_registry_url {
         // Fetch strictly from the role-separated Private Registry service over
@@ -50,11 +53,11 @@ fn ensure_release(store: &Store, job: &Claim, api: Option<&Control>) -> Result<r
         let _guard = TempDir(Some(tmp.clone()));
         for name in ["project.flow.json", "release.json", "approval.json"] {
             let bytes = reg.fetch_file(&job.digest, name)?;
+            ensure!(
+                name != "release.json" || !release::manifest_has_connections(&bytes),
+                "private runs require local database bindings"
+            );
             write(&tmp.join(name), &bytes, false)?;
-            if name == "release.json" && release::manifest_has_connections(&bytes) {
-                let conn_bytes = reg.fetch_file(&job.digest, "connections.json")?;
-                write(&tmp.join("connections.json"), &conn_bytes, false)?;
-            }
         }
         release::install(store, &job.digest, &tmp)?;
     }
@@ -62,7 +65,7 @@ fn ensure_release(store: &Store, job: &Claim, api: Option<&Control>) -> Result<r
     let has_all = ["project.flow.json", "release.json", "approval.json"]
         .iter()
         .all(|f| dir.join(f).is_file());
-    if !has_all && store.cfg.private_registry.is_none() && store.cfg.private_registry_url.is_none() {
+    if !has_all && !private {
         if let Some(api) = api {
             let tmp = store.root.join("work").join(format!(".pull-{}", nonce()?));
             mkdir(&tmp)?;
@@ -79,6 +82,7 @@ fn ensure_release(store: &Store, job: &Claim, api: Option<&Control>) -> Result<r
         }
     }
     let release = release::check(store, &job.digest, &job.binding)?;
+    ensure!(!private || !release.has_connections, "private runs require local database bindings");
     if let Some(runtime) = &job.runtime {
         ensure!(release.plan.runtime == *runtime, "claimed runtime differs from signed release");
     }
@@ -432,7 +436,10 @@ pub fn local(store: &Store, run_id: String, digest: String, stop: &AtomicBool) -
     };
     job.validate()?;
     let _lock = store.lock()?;
-    journal::recover(store, None)?;
+    // A successful offline recovery already verified and reported this run.
+    if journal::recover(store, None)?.as_ref() == Some(&job) {
+        return Ok(());
+    }
     execute(store, &job, None, stop)
 }
 

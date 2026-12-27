@@ -151,6 +151,8 @@ impl AccountDialogState {
         self.rx = None;
         self.restoring_session = false;
         self.session = None;
+        self.remote_snapshot = None;
+        self.selection = SyncSelection::default();
         self.guest_mode = true;
         self.open = false;
         self.password.clear();
@@ -471,6 +473,7 @@ impl AccountDialogState {
         self.restoring_session = false;
         self.open = false;
         self.remote_snapshot = None;
+        self.selection = SyncSelection::default();
         self.password.clear();
         self.operator_token.clear();
         self.settings.protected_token.clear();
@@ -881,7 +884,7 @@ impl AccountDialogState {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Connect to your Control Center account to sync publish defaults, contexts, non-secret DB profiles, and Studio preferences.",
+                        "Sign in to sync publish defaults and Studio preferences. Contexts and DB profiles stay local for enterprise accounts.",
                     )
                     .size(12.0)
                     .color(pal.muted),
@@ -1384,7 +1387,7 @@ impl AccountDialogState {
         } else {
             ui.label(
                 RichText::new(
-                    "Sign in to Control Center with your user account or operator token to synchronize publish defaults, contexts, non-secret DB profiles, and Studio preferences.",
+                    "Sign in with your account or operator token to sync publish defaults and Studio preferences.",
                 )
                 .size(12.0)
                 .color(pal.muted),
@@ -1534,14 +1537,23 @@ impl AccountDialogState {
                     &mut self.selection.publish_defaults,
                     "Publish & scope defaults (tenant, env, pool, binding, OS, TTL)",
                 );
-                ui.checkbox(
-                    &mut self.selection.contexts,
-                    "Reusable contexts (Workspace\\Contexts\\*.ctx.txt)",
-                );
-                ui.checkbox(
-                    &mut self.selection.connections,
-                    "DB connection profiles (metadata only; passwords stay local)",
-                );
+                if self.remote_snapshot.as_ref().is_some_and(|r| r.allows_local_data) {
+                    ui.checkbox(
+                        &mut self.selection.contexts,
+                        "Reusable contexts and values (local development only)",
+                    );
+                    ui.checkbox(
+                        &mut self.selection.connections,
+                        "DB profile metadata (local development only)",
+                    );
+                    if self.selection.contexts || self.selection.connections {
+                        ui.colored_label(pal.amber_fg, "Review these values before syncing with the local SQLite console. Keep credentials in worker bindings.");
+                    }
+                } else {
+                    self.selection.contexts = false;
+                    self.selection.connections = false;
+                    ui.label(RichText::new("Contexts and DB profiles stay on this device.").size(11.5).color(pal.muted));
+                }
                 ui.checkbox(
                     &mut self.selection.preferences,
                     "Studio preferences (theme, favorites, saved references)",

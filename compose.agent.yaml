@@ -15,6 +15,8 @@ services:
       ENVIRONMENT: ${PIPECRAFT_ENVIRONMENT:-qa}
       POOL: ${PIPECRAFT_POOL:-default}
       BINDING: ${PIPECRAFT_BINDING:-v1}
+      PRIVATE_REGISTRY_URL: ${PIPECRAFT_PRIVATE_REGISTRY_URL:-}
+      ALLOW_DB: ${PIPECRAFT_ALLOW_DB:-false}
     volumes:
       - type: bind
         source: ${PIPECRAFT_PROVISION_DIR:-./provision}

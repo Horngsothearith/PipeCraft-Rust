@@ -51,7 +51,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 // Evaluation literals have no reliable secret type. Reject recognizable
 // credential assignments and local paths, then show the exact bytes for review.
-fn private_setting(value: &str) -> bool {
+pub fn private_setting(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     let text = lower.trim();
     if text.starts_with('/')
@@ -81,6 +81,9 @@ fn private_setting(value: &str) -> bool {
         "apikey",
         "privatekey",
         "connectionstring",
+        "accesstoken",
+        "accesskey",
+        "authkey",
         "driver",
         "dsn",
     ]
@@ -101,8 +104,21 @@ pub struct Design {
 
 impl Design {
     pub fn prepare(project_bytes: &[u8], job_id: &str) -> Result<Self, String> {
+        Self::prepare_mode(project_bytes, job_id, false)
+    }
+
+    /// Development-only profile metadata can use the local worker's DB policy.
+    pub fn for_local_development(
+        project_bytes: &[u8],
+        job_id: &str,
+        bundle: bool,
+    ) -> Result<String, String> {
+        Ok(Self::prepare_mode(project_bytes, job_id, bundle)?.json)
+    }
+
+    fn prepare_mode(project_bytes: &[u8], job_id: &str, bundle: bool) -> Result<Self, String> {
         validate_id(job_id, "job ID")?;
-        let (plan, mut project) = policy::prepare(project_bytes)?;
+        let (plan, mut project) = policy::prepare_with_mode(project_bytes, !bundle)?;
         // prepare() resolves referenced constants, discards the raw context and
         // upgrades legacy sequences to graphs. Re-key those graphs deterministically.
         project.name = job_id.into();
@@ -126,7 +142,12 @@ impl Design {
         let bytes = project
             .serialize()
             .map_err(|_| "Cannot normalize project.")?;
-        if validate_for_agent(&bytes)? != plan {
+        let rechecked = if bundle {
+            validate_for_agent_bundled(&bytes)?
+        } else {
+            validate_for_agent(&bytes)?
+        };
+        if rechecked != plan {
             return Err("Export would change the deployment plan.".into());
         }
         Ok(Self {
@@ -156,6 +177,14 @@ impl Design {
         validate_checkout(workspace, checkout)?;
         let target = checkout.join(self.relative_path());
         require_local(&target).map_err(|e| e.to_string())?;
+        for folder in [
+            checkout.join("designs"),
+            checkout.join("designs").join(&self.job_id),
+        ] {
+            if git::is_repository(&folder) {
+                return Err("The design destination is inside another Git repository.".into());
+            }
+        }
         if target.exists() {
             let previous = read_limited(&target, MAX_PROJECT_BYTES).map_err(|e| e.to_string())?;
             if previous == self.json.as_bytes() {
@@ -203,3 +232,7 @@ fn validate_checkout(workspace: &Path, checkout: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "design_tests.rs"]
+mod tests;

@@ -27,7 +27,8 @@ ProtectHome=yes
 # Keep sealed/ and output/ on one mount for atomic rename.
 ReadWritePaths=/var/lib/pipecraft-agent
 ReadOnlyPaths=/var/lib/pipecraft-agent/agent.json /var/lib/pipecraft-agent/volume.id
-ReadOnlyPaths=/var/lib/pipecraft-agent/trust /var/lib/pipecraft-agent/registry /var/lib/pipecraft-agent/input
+# registry/ is the worker's verified cache. The upstream registry stays read-only.
+ReadOnlyPaths=/var/lib/pipecraft-agent/trust /var/lib/pipecraft-agent/connections /var/lib/pipecraft-agent/input
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
