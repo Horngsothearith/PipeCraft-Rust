@@ -1934,8 +1934,47 @@ impl PipeCraftApp {
     }
 }
 
+/// Single-line `TextEdit` isolated in a fixed-width child `Ui` so egui 0.30's
+/// `TextEdit` overflow `allocate_rect` (builder.rs) cannot widen enclosing
+/// `ScrollArea`s or `SidePanel`s when text exceeds the input box width.
+fn clipped_singleline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: Option<&str>,
+) -> egui::Response {
+    let w = ui.available_width().max(40.0);
+    let h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0)
+        .max(ui.spacing().interact_size.y);
+    let (_, rect) = ui.allocate_space(Vec2::new(w, h));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(rect.expand(2.0).intersect(ui.clip_rect()));
+    let mut edit = egui::TextEdit::singleline(text)
+        .desired_width(f32::INFINITY)
+        .min_size(Vec2::new(0.0, h));
+    if let Some(h_text) = hint {
+        edit = edit.hint_text(h_text);
+    }
+    child.add(edit)
+}
+
 impl eframe::App for PipeCraftApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Palette::for_mode(self.dark_mode)
+            .canvas_bg
+            .to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
+    }
+}
+
+impl PipeCraftApp {
+    fn render_ui(&mut self, ctx: &egui::Context) {
         if !self.did_auto_restore {
             self.did_auto_restore = true;
             self.account_dialog.try_auto_restore(ctx, &self.workspace);
@@ -2537,14 +2576,9 @@ impl PipeCraftApp {
         match self.left_tab {
             LeftTab::Palette => {
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!busy, pal.ghost_button("Find component (571)…", pal.accent))
-                        .on_hover_text("Open Component finder (Ctrl+Alt+K)")
-                        .clicked()
-                    {
-                        self.show_finder = true;
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
                         let star_btn = egui::Button::new(
                             RichText::new(if self.only_favorites { "★ Saved" } else { "☆" })
                                 .size(11.5)
@@ -2572,29 +2606,47 @@ impl PipeCraftApp {
                         {
                             self.only_favorites = !self.only_favorites;
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    pal.ghost_button("Find component (571)…", pal.accent)
+                                        .truncate(),
+                                )
+                                .on_hover_text("Open Component finder (Ctrl+Alt+K)")
+                                .clicked()
+                            {
+                                self.show_finder = true;
+                            }
+                        });
                     });
                 });
 
                 ui.add_space(4.0);
+                let mut clear_now = false;
                 ui.horizontal(|ui| {
-                    let query_empty = self.palette_query.is_empty();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.palette_query)
-                            .hint_text("Search 44 components (Ctrl+K)…")
-                            .desired_width(if query_empty {
-                                f32::INFINITY
-                            } else {
-                                (ui.available_width() - 28.0).max(80.0)
-                            }),
-                    );
-                    if self.focus_search_next {
-                        resp.request_focus();
-                        self.focus_search_next = false;
-                    }
-                    if !self.palette_query.is_empty() && ui.small_button("×").clicked() {
-                        self.palette_query.clear();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if !self.palette_query.is_empty() {
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                            if ui.small_button("×").clicked() {
+                                clear_now = true;
+                            }
+                        }
+                        let resp = clipped_singleline(
+                            ui,
+                            &mut self.palette_query,
+                            Some("Search 44 components (Ctrl+K)…"),
+                        );
+                        if self.focus_search_next {
+                            resp.request_focus();
+                            self.focus_search_next = false;
+                        }
+                    });
                 });
+                if clear_now {
+                    self.palette_query.clear();
+                }
                 ui.add_space(8.0);
 
                 let q = self.palette_query.trim().to_lowercase();
@@ -2603,10 +2655,14 @@ impl PipeCraftApp {
                 let mut to_star: Option<(&'static str, &'static str)> = None;
                 let mut to_arm: Option<&'static ComponentDef> = None;
 
+                let list_w = ui.available_width().max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("palette_scroll")
+                    .auto_shrink([false, false])
                     .max_height((ui.available_height() - 32.0).max(120.0))
                     .show(ui, |ui| {
+                        let row_w = list_w.min(ui.available_width());
+                        ui.set_max_width(row_w);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for family in ["Sources", "Prepare", "Transform", "Combine", "Output"] {
                             let matching: Vec<&ComponentDef> = COMPONENTS
@@ -2633,15 +2689,18 @@ impl PipeCraftApp {
                             for comp in matching {
                                 total_shown += 1;
                                 let is_fav = self.favorites.contains(comp.id);
-                                let row_w = ui.available_width();
+                                const STAR_W: f32 = 24.0;
+                                const ROW_GAP: f32 = 4.0;
                                 ui.horizontal(|ui| {
-                                    let body_w = (row_w - 28.0).max(90.0);
+                                    ui.spacing_mut().item_spacing.x = ROW_GAP;
+                                    let body_w = (row_w - STAR_W - ROW_GAP).max(60.0);
                                     let (row_rect, resp) = ui.allocate_exact_size(
                                         Vec2::new(body_w, 30.0),
                                         Sense::click_and_drag(),
                                     );
+                                    let row_painter = ui.painter_at(row_rect);
                                     if resp.hovered() && !busy {
-                                        ui.painter().rect_filled(
+                                        row_painter.rect_filled(
                                             row_rect,
                                             Rounding::same(6.0),
                                             pal.hover_row_bg,
@@ -2655,13 +2714,13 @@ impl PipeCraftApp {
                                         Vec2::splat(22.0),
                                     );
                                     theme::paint_family_tile(
-                                        ui.painter(),
+                                        &row_painter,
                                         tile_r,
                                         pal,
                                         comp.family,
                                         comp.id,
                                     );
-                                    ui.painter().text(
+                                    row_painter.text(
                                         Pos2::new(row_rect.left() + 34.0, row_rect.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         comp.name,
@@ -2683,16 +2742,25 @@ impl PipeCraftApp {
                                         }
                                     }
 
-                                    let star = egui::Button::new(
-                                        RichText::new(if is_fav { "★" } else { "☆" })
-                                            .size(12.0)
-                                            .color(if is_fav { pal.gold } else { pal.subtle }),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::new(22.0, 26.0));
-                                    if ui
-                                        .add(star)
+                                    let (star_rect, star_resp) = ui.allocate_exact_size(
+                                        Vec2::new(STAR_W, 26.0),
+                                        Sense::click(),
+                                    );
+                                    if star_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            star_rect,
+                                            Rounding::same(6.0),
+                                            pal.hover_row_bg,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        star_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        if is_fav { "★" } else { "☆" },
+                                        egui::FontId::proportional(12.0),
+                                        if is_fav { pal.gold } else { pal.subtle },
+                                    );
+                                    if star_resp
                                         .on_hover_text(if is_fav {
                                             "Remove from Saved"
                                         } else {
@@ -2749,10 +2817,14 @@ impl PipeCraftApp {
                 });
                 ui.add_space(8.0);
 
+                let list_w = ui.available_width().max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("repo_scroll")
+                    .auto_shrink([false, false])
                     .max_height((ui.available_height() - 32.0).max(120.0))
                     .show(ui, |ui| {
+                        let row_w = list_w.min(ui.available_width());
+                        ui.set_max_width(row_w);
                         pal.card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -2797,12 +2869,15 @@ impl PipeCraftApp {
                                 .color(pal.muted),
                             );
                             ui.add_space(8.0);
+                            let card_btn_w = ui.available_width().min((row_w - 26.0).max(60.0));
                             let btn = if self.is_git_repo {
                                 pal.primary_button("Commit & Push")
-                                    .min_size(Vec2::new(ui.available_width(), 28.0))
+                                    .truncate()
+                                    .min_size(Vec2::new(card_btn_w, 28.0))
                             } else {
                                 pal.secondary_button("Setup Git repo")
-                                    .min_size(Vec2::new(ui.available_width(), 28.0))
+                                    .truncate()
+                                    .min_size(Vec2::new(card_btn_w, 28.0))
                             };
                             if ui.add_enabled(!busy, btn).clicked() {
                                 self.git_dialog.open_dialog(ctx, &self.workspace);
@@ -2837,7 +2912,8 @@ impl PipeCraftApp {
                                     Color32::TRANSPARENT
                                 })
                                 .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(ui.available_width(), 26.0));
+                                .truncate()
+                                .min_size(Vec2::new(row_w, 26.0));
                                 if ui.add_enabled(!busy, btn).clicked() {
                                     self.open_named_project(&name);
                                 }
@@ -2862,7 +2938,8 @@ impl PipeCraftApp {
                                     .add_enabled(
                                         !busy,
                                         pal.ghost_button(&fname, pal.ink)
-                                            .min_size(Vec2::new(ui.available_width(), 25.0)),
+                                            .truncate()
+                                            .min_size(Vec2::new(row_w, 25.0)),
                                     )
                                     .on_hover_text("Click to add matching reader step")
                                     .clicked()
@@ -2900,7 +2977,8 @@ impl PipeCraftApp {
                                     .add_enabled(
                                         !busy,
                                         pal.ghost_button(&cname, pal.accent)
-                                            .min_size(Vec2::new(ui.available_width(), 25.0)),
+                                            .truncate()
+                                            .min_size(Vec2::new(row_w, 25.0)),
                                     )
                                     .on_hover_text(format!("Apply context {} to current job", cname))
                                     .clicked()
@@ -2937,7 +3015,8 @@ impl PipeCraftApp {
                                     .add_enabled(
                                         !busy,
                                         pal.ghost_button(&dbname, pal.ink)
-                                            .min_size(Vec2::new(ui.available_width(), 25.0)),
+                                            .truncate()
+                                            .min_size(Vec2::new(row_w, 25.0)),
                                     )
                                     .on_hover_text(format!("Add DB Input using {}", dbname))
                                     .clicked()
@@ -2955,7 +3034,8 @@ impl PipeCraftApp {
                             .add_enabled(
                                 !busy,
                                 pal.secondary_button("Manage DB connections")
-                                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                    .truncate()
+                                    .min_size(Vec2::new(row_w, 28.0)),
                             )
                             .clicked()
                         {
@@ -2965,7 +3045,8 @@ impl PipeCraftApp {
                         if ui
                             .add(
                                 pal.ghost_button("Copy input folder path", pal.muted)
-                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
+                                    .truncate()
+                                    .min_size(Vec2::new(row_w, 26.0)),
                             )
                             .clicked()
                         {
@@ -4439,19 +4520,26 @@ impl PipeCraftApp {
         let orig_step = self.project.steps[idx].clone();
         let mut new_values = orig_step.values.clone();
 
+        let panel_w = ui.available_width().max(140.0);
         egui::ScrollArea::vertical()
             .id_salt("inspector_scroll")
+            .auto_shrink([false, false])
             .max_height((ui.available_height() - 44.0).max(160.0))
             .show(ui, |ui| {
+                let content_w = panel_w.min(ui.available_width());
+                ui.set_max_width(content_w);
                 ui.horizontal(|ui| {
                     let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                     theme::paint_family_tile(ui.painter(), badge, pal, def.family, def.id);
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(orig_step.display_name())
-                                .size(15.0)
-                                .strong()
-                                .color(pal.ink),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(orig_step.display_name())
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal.ink),
+                            )
+                            .truncate(),
                         );
                         if orig_step
                             .label
@@ -4480,7 +4568,8 @@ impl PipeCraftApp {
                         .add_enabled(
                             !busy,
                             pal.primary_button("Open mapping editor")
-                                .min_size(Vec2::new(ui.available_width(), 30.0)),
+                                .truncate()
+                                .min_size(Vec2::new(content_w, 30.0)),
                         )
                         .clicked()
                     {
@@ -4507,7 +4596,8 @@ impl PipeCraftApp {
                         "choice" => {
                             egui::ComboBox::from_id_salt(("choice", idx, fi))
                                 .selected_text(val.as_str())
-                                .width(ui.available_width())
+                                .width(content_w)
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     for &opt in field.choices {
                                         if ui.selectable_value(val, opt.to_string(), opt).changed() {
@@ -4523,34 +4613,50 @@ impl PipeCraftApp {
                         "connection" => {
                             let conns = self.saved_connections.clone();
                             ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt(("conn", idx, fi))
-                                    .selected_text(if val.is_empty() {
-                                        "Choose…"
-                                    } else {
-                                        val.as_str()
-                                    })
-                                    .width((ui.available_width() - 36.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_value(val, String::new(), "(none)").changed()
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().button_padding = Vec2::new(6.0, 5.0);
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(28.0, 26.0),
+                                                pal.secondary_button("↻"),
+                                            )
+                                            .on_hover_text("Refresh saved connections")
+                                            .clicked()
                                         {
+                                            self.refresh_workspace_lists();
                                             changed = true;
-                                            push_undo_choice = true;
                                         }
-                                        for c in &conns {
-                                            if ui.selectable_value(val, c.clone(), c).changed() {
-                                                changed = true;
-                                                push_undo_choice = true;
-                                            }
-                                        }
-                                    });
-                                if ui
-                                    .add(pal.secondary_button("↻"))
-                                    .on_hover_text("Refresh saved connections")
-                                    .clicked()
-                                {
-                                    self.refresh_workspace_lists();
-                                    changed = true;
-                                }
+                                        egui::ComboBox::from_id_salt(("conn", idx, fi))
+                                            .selected_text(if val.is_empty() {
+                                                "Choose…"
+                                            } else {
+                                                val.as_str()
+                                            })
+                                            .width(ui.available_width().max(80.0))
+                                            .truncate()
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(val, String::new(), "(none)")
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                    push_undo_choice = true;
+                                                }
+                                                for c in &conns {
+                                                    if ui
+                                                        .selectable_value(val, c.clone(), c)
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                        push_undo_choice = true;
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
                             });
                             if conns.is_empty() {
                                 ui.label(
@@ -4564,7 +4670,8 @@ impl PipeCraftApp {
                                 .add_enabled(
                                     !busy,
                                     pal.secondary_button("Manage DB connections")
-                                        .min_size(Vec2::new(ui.available_width(), 27.0)),
+                                        .truncate()
+                                        .min_size(Vec2::new(content_w, 27.0)),
                                 )
                                 .clicked()
                             {
@@ -4582,34 +4689,50 @@ impl PipeCraftApp {
                                 .cloned()
                                 .collect();
                             ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt(("file", idx, fi))
-                                    .selected_text(if val.is_empty() {
-                                        "Choose…"
-                                    } else {
-                                        val.as_str()
-                                    })
-                                    .width((ui.available_width() - 36.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_value(val, String::new(), "(none)").changed()
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().button_padding = Vec2::new(6.0, 5.0);
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(28.0, 26.0),
+                                                pal.secondary_button("↻"),
+                                            )
+                                            .on_hover_text("Refresh Workspace\\Input files")
+                                            .clicked()
                                         {
+                                            self.refresh_workspace_lists();
                                             changed = true;
-                                            push_undo_choice = true;
                                         }
-                                        for f in &matching {
-                                            if ui.selectable_value(val, f.clone(), f).changed() {
-                                                changed = true;
-                                                push_undo_choice = true;
-                                            }
-                                        }
-                                    });
-                                if ui
-                                    .add(pal.secondary_button("↻"))
-                                    .on_hover_text("Refresh Workspace\\Input files")
-                                    .clicked()
-                                {
-                                    self.refresh_workspace_lists();
-                                    changed = true;
-                                }
+                                        egui::ComboBox::from_id_salt(("file", idx, fi))
+                                            .selected_text(if val.is_empty() {
+                                                "Choose…"
+                                            } else {
+                                                val.as_str()
+                                            })
+                                            .width(ui.available_width().max(80.0))
+                                            .truncate()
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(val, String::new(), "(none)")
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                    push_undo_choice = true;
+                                                }
+                                                for f in &matching {
+                                                    if ui
+                                                        .selectable_value(val, f.clone(), f)
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                        push_undo_choice = true;
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
                             });
                             if matching.is_empty() {
                                 ui.label(
@@ -4624,7 +4747,8 @@ impl PipeCraftApp {
                             if ui
                                 .add(
                                     pal.ghost_button("Copy input folder path", pal.accent)
-                                        .min_size(Vec2::new(ui.available_width(), 24.0)),
+                                        .truncate()
+                                        .min_size(Vec2::new(content_w, 24.0)),
                                 )
                                 .clicked()
                             {
@@ -4639,16 +4763,11 @@ impl PipeCraftApp {
                             } else {
                                 &main_cols
                             };
-                            ui.horizontal(|ui| {
-                                let w = if cols.is_empty() {
-                                    ui.available_width()
-                                } else {
-                                    (ui.available_width() - 34.0).max(100.0)
-                                };
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(val)
-                                        .hint_text("Column name or ${var}")
-                                        .desired_width(w),
+                            if cols.is_empty() {
+                                let resp = clipped_singleline(
+                                    ui,
+                                    val,
+                                    Some("Column name or ${var}"),
                                 );
                                 if resp.changed() {
                                     changed = true;
@@ -4657,26 +4776,46 @@ impl PipeCraftApp {
                                 if resp.lost_focus() {
                                     edit_lost_focus = true;
                                 }
-                                if !cols.is_empty() {
-                                    ui.menu_button("▾", |ui| {
-                                        if ui.button("(none)").clicked() {
-                                            val.clear();
-                                            changed = true;
-                                            push_undo_choice = true;
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        for c in cols {
-                                            if ui.button(c).clicked() {
-                                                *val = c.clone();
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.spacing_mut().button_padding = Vec2::new(6.0, 5.0);
+                                            ui.menu_button("▾", |ui| {
+                                                if ui.button("(none)").clicked() {
+                                                    val.clear();
+                                                    changed = true;
+                                                    push_undo_choice = true;
+                                                    ui.close_menu();
+                                                }
+                                                ui.separator();
+                                                for c in cols {
+                                                    if ui.button(c).clicked() {
+                                                        *val = c.clone();
+                                                        changed = true;
+                                                        push_undo_choice = true;
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                            let resp = clipped_singleline(
+                                                ui,
+                                                val,
+                                                Some("Column name or ${var}"),
+                                            );
+                                            if resp.changed() {
                                                 changed = true;
-                                                push_undo_choice = true;
-                                                ui.close_menu();
+                                                edit_text_field = Some(fi);
                                             }
-                                        }
-                                    });
-                                }
-                            });
+                                            if resp.lost_focus() {
+                                                edit_lost_focus = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
                         }
                         "table" => {
                             let rows = if matches!(step_id.as_str(), "map" | "dbInput" | "dbRow") {
@@ -4699,9 +4838,7 @@ impl PipeCraftApp {
                             }
                         }
                         _ => {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(val).desired_width(f32::INFINITY),
-                            );
+                            let resp = clipped_singleline(ui, val, None);
                             if resp.changed() {
                                 changed = true;
                                 edit_text_field = Some(fi);
@@ -4718,7 +4855,8 @@ impl PipeCraftApp {
                     if ui
                         .add(
                             pal.secondary_button("Copy output folder path")
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                .truncate()
+                                .min_size(Vec2::new(content_w, 28.0)),
                         )
                         .clicked()
                     {
@@ -4784,7 +4922,8 @@ impl PipeCraftApp {
                         .add_enabled(
                             !busy,
                             pal.secondary_button("Compare schema")
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                .truncate()
+                                .min_size(Vec2::new(content_w, 28.0)),
                         )
                         .clicked()
                     {
@@ -4832,19 +4971,12 @@ impl PipeCraftApp {
                                 }
                                 None => format!("{} (unconnected)", port_title),
                             };
-                            ui.label(
-                                RichText::new(label_text)
-                                    .size(12.0)
-                                    .color(if existing.is_some() {
-                                        pal.muted
-                                    } else {
-                                        pal.red
-                                    }),
-                            );
-                            if let Some((li, _)) = existing {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if let Some((li, _)) = existing {
+                                        ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
                                         if ui
                                             .add_enabled(!busy, egui::Button::new("✎").small())
                                             .on_hover_text("Name this connection")
@@ -4859,9 +4991,26 @@ impl PipeCraftApp {
                                         {
                                             insert_on_link = Some(li);
                                         }
-                                    },
-                                );
-                            }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(label_text).size(12.0).color(
+                                                        if existing.is_some() {
+                                                            pal.muted
+                                                        } else {
+                                                            pal.red
+                                                        },
+                                                    ),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
                         });
 
                         let mut options: Vec<(String, Option<(usize, bool)>)> =
@@ -4895,7 +5044,8 @@ impl PipeCraftApp {
                         let mut picked = current_opt;
                         egui::ComboBox::from_id_salt(("incoming", idx, port))
                             .selected_text(&options[current_opt].0)
-                            .width(ui.available_width())
+                            .width(content_w)
+                            .truncate()
                             .show_ui(ui, |ui| {
                                 for (oi, (lbl, _)) in options.iter().enumerate() {
                                     ui.selectable_value(&mut picked, oi, lbl);
@@ -4942,6 +5092,8 @@ impl PipeCraftApp {
         // Bottom step edit actions bar
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 4.0);
                 if ui
                     .add_enabled(!busy, pal.secondary_button("Rename"))
                     .on_hover_text("Rename component (F2)")
@@ -5067,7 +5219,13 @@ impl PipeCraftApp {
         ui.label(RichText::new("Workspace").size(15.0).strong().color(pal.ink));
         ui.separator();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let panel_w = ui.available_width().max(140.0);
+        egui::ScrollArea::vertical()
+            .id_salt("workspace_home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+            let content_w = panel_w.min(ui.available_width());
+            ui.set_max_width(content_w);
             let names = self.saved_projects.clone();
             pal.section_heading(ui, "SAVED PROJECTS", Some(names.len()));
             ui.add_space(4.0);
@@ -5084,7 +5242,8 @@ impl PipeCraftApp {
                     if ui
                         .add(
                             pal.ghost_button(name, pal.accent)
-                                .min_size(Vec2::new(ui.available_width(), 26.0)),
+                                .truncate()
+                                .min_size(Vec2::new(content_w, 26.0)),
                         )
                         .clicked()
                     {
@@ -5142,7 +5301,8 @@ impl PipeCraftApp {
             if ui
                 .add(
                     pal.secondary_button("Copy input folder path")
-                        .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        .truncate()
+                        .min_size(Vec2::new(content_w, 28.0)),
                 )
                 .clicked()
             {
@@ -6668,13 +6828,155 @@ fn draw_snapshot_table(
     copied_cell
 }
 
+fn parse_workspace_arg(args: &[String]) -> Option<std::path::PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--workspace" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(std::path::PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--workspace=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_dir_for_prefix(path: &std::path::Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn is_under_dir(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let b = normalize_dir_for_prefix(base);
+    if b.is_empty() {
+        return false;
+    }
+    let p = normalize_dir_for_prefix(path);
+    if p == b {
+        return true;
+    }
+    let prefix = if b.ends_with('\\') {
+        b
+    } else {
+        format!("{b}\\")
+    };
+    p.starts_with(&prefix)
+}
+
+fn is_installed_location(exe_dir: &std::path::Path, program_files: &[std::path::PathBuf]) -> bool {
+    exe_dir.join(".installed").is_file()
+        || exe_dir.join("unins000.exe").is_file()
+        || program_files.iter().any(|pf| is_under_dir(exe_dir, pf))
+}
+
+fn resolve_workspace_base(
+    exe_dir: &std::path::Path,
+    args: &[String],
+    env_workspace: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+    program_files: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    if let Some(dir) = parse_workspace_arg(args) {
+        return dir;
+    }
+    if let Some(val) = env_workspace {
+        if !val.to_string_lossy().trim().is_empty() {
+            return std::path::PathBuf::from(val);
+        }
+    }
+    if is_installed_location(exe_dir, program_files) {
+        if let Some(lad) = local_app_data {
+            if !lad.to_string_lossy().trim().is_empty() {
+                return std::path::PathBuf::from(lad).join("PipeCraft Studio");
+            }
+        }
+    }
+    exe_dir.to_path_buf()
+}
+
+fn show_startup_error(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut core::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                utype: u32,
+            ) -> i32;
+        }
+
+        const MB_OK_ICONERROR: u32 = 0x0000_0010;
+        let text: Vec<u16> = OsStr::new(message).encode_wide().chain([0]).collect();
+        let caption: Vec<u16> = OsStr::new("PipeCraft Studio")
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: Both UTF-16 buffers are NUL-terminated and live for the duration of MessageBoxW.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK_ICONERROR,
+            );
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap());
 
-    let workspace = Workspace::open(&exe_dir).expect("Failed to open local Workspace folder");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env_workspace = std::env::var_os("PIPECRAFT_WORKSPACE");
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let program_files: Vec<std::path::PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+
+    let workspace_base = resolve_workspace_base(
+        &exe_dir,
+        &args,
+        env_workspace,
+        local_app_data,
+        &program_files,
+    );
+
+    let workspace = match Workspace::open(&workspace_base) {
+        Ok(ws) => ws,
+        Err(err) => {
+            show_startup_error(&format!(
+                "Could not open PipeCraft Studio workspace at:\n{}\n\n{err}",
+                workspace_base.join("Workspace").display()
+            ));
+            std::process::exit(1);
+        }
+    };
     let dark_mode = read_theme_pref(&workspace);
 
     let options = eframe::NativeOptions {
@@ -6686,7 +6988,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "PipeCraft Studio",
         options,
         Box::new(move |cc| {
@@ -6694,5 +6996,353 @@ fn main() -> eframe::Result<()> {
             theme::apply_studio_visuals(&cc.egui_ctx, dark_mode);
             Ok(Box::new(PipeCraftApp::new(workspace, dark_mode)))
         }),
-    )
+    );
+    if let Err(ref err) = result {
+        show_startup_error(&format!("PipeCraft Studio could not start:\n\n{err}"));
+    }
+    result
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "pipecraft-startup-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cli_workspace_overrides_env_and_installed() {
+        let exe_dir = Path::new(r"C:\Program Files\PipeCraft Studio");
+        let pf = vec![PathBuf::from(r"C:\Program Files")];
+        let env_ws = Some(OsString::from(r"D:\EnvWorkspace"));
+        let lad = Some(OsString::from(r"C:\Users\alice\AppData\Local"));
+
+        let args_space = vec!["--workspace".to_string(), r"E:\CliSpace".to_string()];
+        assert_eq!(
+            resolve_workspace_base(exe_dir, &args_space, env_ws.clone(), lad.clone(), &pf),
+            PathBuf::from(r"E:\CliSpace")
+        );
+
+        let args_eq = vec![r"--workspace=E:\CliEq".to_string()];
+        assert_eq!(
+            resolve_workspace_base(exe_dir, &args_eq, env_ws, lad, &pf),
+            PathBuf::from(r"E:\CliEq")
+        );
+    }
+
+    #[test]
+    fn env_workspace_overrides_installed_default() {
+        let exe_dir = Path::new(r"C:\Program Files\PipeCraft Studio");
+        let pf = vec![PathBuf::from(r"C:\Program Files")];
+        let resolved = resolve_workspace_base(
+            exe_dir,
+            &[],
+            Some(OsString::from(r"D:\Shared\Studio")),
+            Some(OsString::from(r"C:\Users\alice\AppData\Local")),
+            &pf,
+        );
+        assert_eq!(resolved, PathBuf::from(r"D:\Shared\Studio"));
+    }
+
+    #[test]
+    fn installed_detection_covers_markers_and_program_files() {
+        let pf = vec![PathBuf::from(r"C:\Program Files")];
+        let lad = Some(OsString::from(r"C:\Users\alice\AppData\Local"));
+
+        let pf_app = Path::new(r"C:\Program Files\PipeCraft Studio");
+        assert!(is_installed_location(pf_app, &pf));
+        assert_eq!(
+            resolve_workspace_base(pf_app, &[], None, lad.clone(), &pf),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\PipeCraft Studio")
+        );
+
+        let sibling = Path::new(r"C:\Program Files2\PipeCraft Studio");
+        assert!(!is_installed_location(sibling, &pf));
+        assert_eq!(
+            resolve_workspace_base(sibling, &[], None, lad.clone(), &pf),
+            sibling.to_path_buf()
+        );
+
+        let tmp_installed = TempDir::new("marker");
+        std::fs::write(tmp_installed.0.join(".installed"), "installed\n").unwrap();
+        assert!(is_installed_location(&tmp_installed.0, &[]));
+        assert_eq!(
+            resolve_workspace_base(&tmp_installed.0, &[], None, lad.clone(), &[]),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\PipeCraft Studio")
+        );
+
+        let tmp_unins = TempDir::new("unins");
+        std::fs::write(tmp_unins.0.join("unins000.exe"), "").unwrap();
+        assert!(is_installed_location(&tmp_unins.0, &[]));
+        assert_eq!(
+            resolve_workspace_base(&tmp_unins.0, &[], None, lad, &[]),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\PipeCraft Studio")
+        );
+    }
+
+    #[test]
+    fn portable_mode_keeps_exe_dir_workspace() {
+        let tmp = TempDir::new("portable");
+        let pf = vec![PathBuf::from(r"C:\Program Files")];
+        let lad = Some(OsString::from(r"C:\Users\alice\AppData\Local"));
+        assert!(!is_installed_location(&tmp.0, &pf));
+        assert_eq!(
+            resolve_workspace_base(&tmp.0, &[], None, lad, &pf),
+            tmp.0
+        );
+    }
+
+    #[test]
+    fn opens_nested_local_app_data_workspace_when_missing() {
+        let tmp = TempDir::new("nested");
+        let base = tmp.0.join("PipeCraft Studio");
+        assert!(!base.exists());
+        let ws = Workspace::open(&base).expect("Workspace::open should create missing parent dirs");
+        assert!(ws.projects_dir().is_dir());
+        assert!(ws.input_dir().is_dir());
+        assert!(ws.output_dir().is_dir());
+        assert!(ws.connections_dir().is_dir());
+        assert!(ws.contexts_dir().is_dir());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "pipecraft-layout-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn new_test_app(label: &str) -> (TempDir, PipeCraftApp, egui::Context) {
+        let tmp = TempDir::new(label);
+        let ws = Workspace::open(&tmp.0).expect("open temp workspace");
+        let mut app = PipeCraftApp::new(ws, false);
+        app.did_auto_restore = true;
+        app.account_dialog.enter_guest_mode();
+        let ctx = egui::Context::default();
+        theme::apply_studio_visuals(&ctx, false);
+        (tmp, app, ctx)
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut PipeCraftApp) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.render_ui(ctx);
+        });
+    }
+
+    fn panel_width(ctx: &egui::Context, id: &str) -> f32 {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id))
+            .unwrap_or_else(|| panic!("missing PanelState for {id}"))
+            .rect
+            .width()
+    }
+
+    fn seed_panel_width(ctx: &egui::Context, id: &str, width: f32) {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.0));
+        ctx.data_mut(|d| {
+            d.insert_persisted(
+                egui::Id::new(id),
+                egui::containers::panel::PanelState { rect },
+            );
+        });
+    }
+
+    #[test]
+    fn left_sidebar_palette_does_not_overflow_or_create_gap() {
+        let (_tmp, mut app, ctx) = new_test_app("palette");
+        let mut prev_left_w: Option<f32> = None;
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            let right_w = panel_width(&ctx, "inspector");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar grew unexpectedly: {left_w}"
+            );
+            assert!(
+                left_w + right_w <= 582.0,
+                "combined sidebar widths grew unexpectedly: left={left_w}, right={right_w}"
+            );
+            if let Some(prev) = prev_left_w {
+                assert!(
+                    (left_w - prev).abs() <= 0.5,
+                    "left_sidebar width drifted between frames: prev={prev}, now={left_w}"
+                );
+            }
+            prev_left_w = Some(left_w);
+        }
+
+        app.palette_query = "db".into();
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar overflowed with palette_query: {left_w}"
+            );
+        }
+
+        app.palette_query = "very_long_search_query_without_spaces_".repeat(3);
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar overflowed with long palette_query: {left_w}"
+            );
+        }
+
+        app.palette_query.clear();
+        app.only_favorites = true;
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar overflowed with only_favorites: {left_w}"
+            );
+        }
+
+        // Also verify canvas width has no phantom gap when a step is present
+        app.only_favorites = false;
+        let step = Step::new("read", &[]);
+        app.project.steps.push(step);
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            let right_w = panel_width(&ctx, "inspector");
+            assert!(left_w <= 263.0, "left_sidebar overflowed with step: {left_w}");
+            assert!(
+                left_w + right_w <= 582.0,
+                "sidebars overflowed with step: left={left_w}, right={right_w}"
+            );
+            let expected_canvas_w = 1440.0 - left_w - right_w;
+            assert!(
+                (app.last_canvas_size.x - expected_canvas_w).abs() <= 4.0,
+                "canvas width gap detected: canvas_x={}, expected={expected_canvas_w}",
+                app.last_canvas_size.x
+            );
+        }
+    }
+
+    #[test]
+    fn left_sidebar_repository_truncates_long_names() {
+        let (_tmp, mut app, ctx) = new_test_app("repo");
+        let long_name = "a".repeat(80);
+        app.left_tab = LeftTab::Repository;
+        app.saved_projects = vec![long_name.clone()];
+        app.input_files = vec![format!("{long_name}.csv")];
+        app.saved_contexts = vec![long_name.clone()];
+        app.saved_connections = vec![long_name];
+        for _ in 0..6 {
+            run_frame(&ctx, &mut app);
+            let left_w = panel_width(&ctx, "left_sidebar");
+            assert!(
+                left_w <= 263.0,
+                "left_sidebar overflowed on Repository tab: {left_w}"
+            );
+        }
+    }
+
+    #[test]
+    fn side_panels_fit_at_min_width_with_inspector_controls() {
+        let (_tmp, mut app, ctx) = new_test_app("min-width");
+        seed_panel_width(&ctx, "left_sidebar", 216.0);
+        seed_panel_width(&ctx, "inspector", 256.0);
+
+        let long_val = "very_long_unbroken_identifier_value_".repeat(3);
+        let mut s_read = Step::new("read", &[&format!("{long_val}.csv")]);
+        s_read.key = "s_read".into();
+        let mut s_db = Step::new("dbInput", &[&long_val, "SELECT * FROM some_very_long_table_name"]);
+        s_db.key = "s_db".into();
+        let mut s_join = Step::new("joinRows", &[&long_val, &long_val]);
+        s_join.key = "s_join".into();
+
+        app.input_files = vec![format!("{long_val}.csv")];
+        app.saved_connections = vec![long_val.clone()];
+        app.project.steps = vec![s_read, s_db, s_join];
+        app.project.links = vec![
+            pipecraft_core::graph::Link {
+                from: "s_read".into(),
+                to: "s_join".into(),
+                port: 0,
+                reject: false,
+                name: Some(long_val.clone()),
+            },
+            pipecraft_core::graph::Link {
+                from: "s_db".into(),
+                to: "s_join".into(),
+                port: 1,
+                reject: false,
+                name: Some(long_val),
+            },
+        ];
+        app.only_favorites = true;
+
+        for sel in [0, 1, 2] {
+            app.selected = Some(sel);
+            for _ in 0..4 {
+                run_frame(&ctx, &mut app);
+                let left_w = panel_width(&ctx, "left_sidebar");
+                let right_w = panel_width(&ctx, "inspector");
+                assert!(
+                    left_w <= 217.0,
+                    "left_sidebar grew past min width for sel={sel}: {left_w}"
+                );
+                assert!(
+                    right_w <= 257.0,
+                    "inspector grew past min width for sel={sel}: {right_w}"
+                );
+            }
+        }
+    }
 }
