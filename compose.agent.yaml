@@ -1,0 +1,29 @@
+# One worker for an existing HTTPS controller. See deploy/agent/docker/README.md.
+name: pipecraft-worker
+services:
+  agent:
+    extends:
+      file: deploy/agent/docker/worker.yaml
+      service: agent
+    command: [worker, external]
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      AGENT_ID: ${PIPECRAFT_AGENT_ID:?Set a unique agent ID}
+      ENDPOINT: ${PIPECRAFT_ENDPOINT:?Set the control HTTPS origin}
+      TENANT: ${PIPECRAFT_TENANT:-demo}
+      ENVIRONMENT: ${PIPECRAFT_ENVIRONMENT:-qa}
+      POOL: ${PIPECRAFT_POOL:-default}
+      BINDING: ${PIPECRAFT_BINDING:-v1}
+      PRIVATE_REGISTRY_URL: ${PIPECRAFT_PRIVATE_REGISTRY_URL:-}
+      ALLOW_DB: ${PIPECRAFT_ALLOW_DB:-false}
+    volumes:
+      - type: bind
+        source: ${PIPECRAFT_PROVISION_DIR:-./provision}
+        target: /provision
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  agent-data:

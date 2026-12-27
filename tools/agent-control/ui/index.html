@@ -1,0 +1,1664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PipeCraft Control Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232355d7'/%3E%3Cpath fill='white' d='M7 25V7h12a7 7 0 0 1 0 14h-5v-5h5a2 2 0 0 0 0-4h-7v13z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <svg aria-hidden="true" width="0" height="0" class="sprite" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="brand" viewBox="0 0 36 36">
+      <path fill="#609bff" d="M2 33V11a9 9 0 0 1 9-9h10a13 13 0 0 1 0 26h-4v-7h4a6 6 0 0 0 0-12H11a2 2 0 0 0-2 2v22z"/>
+      <path fill="#86f4ee" d="M12 33V16a4 4 0 0 1 4-4h5a3 3 0 0 1 0 6h-2a1 1 0 0 0-1 1v14z"/>
+    </symbol>
+    <!-- Lucide 0.468.0
+    ISC License
+
+    Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+    WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+    ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+    -->
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1" /><rect width="7" height="5" x="14" y="3" rx="1" /><rect width="7" height="9" x="14" y="12" rx="1" /><rect width="7" height="5" x="3" y="16" rx="1" /></symbol>
+    <symbol id="i-events" viewBox="0 0 24 24"><path d="M15 12h-5" /><path d="M15 8h-5" /><path d="M19 17V5a2 2 0 0 0-2-2H4" /><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3" /></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><polygon points="10 8 16 12 10 16 10 8" /></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18" /></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" /><path d="M12 17h.01" /></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5" /><path d="M20 21a8 8 0 0 0-16 0" /></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" /></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4" /><line x1="10" x2="3" y1="4" y2="4" /><line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" /><line x1="21" x2="16" y1="20" y2="20" /><line x1="12" x2="3" y1="20" y2="20" /><line x1="14" x2="14" y1="2" y2="6" /><line x1="8" x2="8" y1="10" y2="14" /><line x1="16" x2="16" y1="18" y2="22" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="m9 12 2 2 4-4" /></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /><path d="M12 9v4" /><path d="M12 17h.01" /></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" x2="9" y1="12" y2="12" /></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /><line x1="10" x2="10" y1="11" y2="17" /><line x1="14" x2="14" y1="11" y2="17" /></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect width="20" height="8" x="2" y="14" rx="2" ry="2" /><line x1="6" x2="6.01" y1="6" y2="6" /><line x1="6" x2="6.01" y1="18" y2="18" /></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M8 2v4" /><path d="M16 2v4" /><rect width="18" height="18" x="3" y="4" rx="2" /><path d="M3 10h18" /></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" /><circle cx="12" cy="12" r="3" /></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" /><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" /><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" /><path d="m2 2 20 20" /></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2" /><rect width="6" height="6" x="9" y="9" rx="1" /><path d="M15 2v2" /><path d="M15 20v2" /><path d="M2 15h2" /><path d="M2 9h2" /><path d="M20 15h2" /><path d="M20 9h2" /><path d="M9 2v2" /><path d="M9 20v2" /></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+    <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3" /><path d="M3 5v14a9 3 0 0 0 18 0V5" /><path d="M3 12a9 3 0 0 0 18 0" /></symbol>
+  </svg>
+  <div id="starting" role="status">Connecting to PipeCraft…</div>
+  <noscript>Enable JavaScript to use the PipeCraft Control Center.</noscript>
+  <main id="auth-screen" class="auth-screen hidden">
+    <div class="auth-identity">
+      <div class="wordmark"><svg class="brand-logo" aria-hidden="true"><use href="#brand"/></svg><span>PipeCraft</span></div>
+      <div class="auth-intro">
+        <p class="auth-title">Control Center</p>
+        <p>Manage batch runs, schedules and worker pools across your Windows and Linux fleet.</p>
+      </div>
+      <svg class="network-art" aria-hidden="true" viewBox="0 0 720 420" fill="none">
+          <defs>
+            <pattern id="lattice" width="88" height="48" patternUnits="userSpaceOnUse">
+              <path d="M0 24 44 0 88 24 44 48Z" stroke="#8bb9ff" opacity=".14"/>
+              <circle cx="44" r="1.8" fill="#9edbff" opacity=".45"/>
+            </pattern>
+            <radialGradient id="decay">
+              <stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+            </radialGradient>
+            <mask id="soft"><ellipse cx="360" cy="230" rx="470" ry="245" fill="url(#decay)"/></mask>
+            <linearGradient id="north" x1="0" y1="0" x2="1" y2="1">
+              <stop stop-color="#61dfff"/><stop offset=".48" stop-color="#2a80ff"/><stop offset="1" stop-color="#3042e5"/>
+            </linearGradient>
+            <linearGradient id="west">
+              <stop stop-color="#2142c1"/><stop offset="1" stop-color="#4183fe"/>
+            </linearGradient>
+            <linearGradient id="east">
+              <stop stop-color="#1a3fc1"/><stop offset="1" stop-color="#131f6f"/>
+            </linearGradient>
+            <linearGradient id="wire">
+              <stop stop-color="#3771fe"/><stop offset=".5" stop-color="#75f2ff"/><stop offset="1" stop-color="#4672ff"/>
+            </linearGradient>
+            <g id="tile" stroke-linejoin="round">
+              <path d="M-84 0v23L0 69V45Z" fill="url(#west)" stroke="#498fff"/>
+              <path d="M84 0v23L0 69V45Z" fill="url(#east)" stroke="#3967df"/>
+              <path d="M-84 0 0-46 84 0 0 46Z" fill="url(#north)" stroke="#99e4ff" stroke-width="1.5"/>
+              <path d="M-74 0 0-40 74 0 0 40Z" stroke="#cbf1ff" opacity=".5"/>
+              <path d="m-72 17 27 15" stroke="#94f7ff" stroke-width="3" stroke-linecap="round"/>
+              <path d="m12 51 20-11m5-3 6-3" stroke="#48dfff" stroke-width="3" stroke-linecap="round"/>
+            </g>
+            <g id="satellite">
+              <path d="M0-54 98 0 0 54-98 0Z" stroke="#5791ff" fill="#103382" opacity=".6"/>
+              <use href="#tile" transform="translate(0 -27)"/>
+              <path d="M-27-26 0-41 27-26 0-12Z" fill="#d5faff"/>
+            </g>
+          </defs>
+          <g mask="url(#soft)">
+            <path fill="url(#lattice)" d="M0 0h720v420H0z"/>
+            <path d="M-53 40 182 168 81 223l-132 72M770 85 540 211l154 84 94-51M0 340l168-92 131 72-145 79m561-11-157-86-150 82 50 28" stroke="#448fff" stroke-width="1.5"/>
+          </g>
+          <g stroke="url(#wire)" stroke-width="2.2" stroke-linejoin="round">
+            <path d="m-10 100 150 82 130-71 278 152 200-109M-20 270l151-82 340 185 126-69L743 384"/>
+            <path d="m112 435 241-132-143-78-111 60L-14 223M360 222l207-113 182 99"/>
+            <path d="m-24 398 217-118 167-91 174 95 213-117" stroke-dasharray="5 5"/>
+          </g>
+          <g fill="#c4faff" stroke="#289aff" stroke-width="2">
+            <circle cx="270" cy="111" r="4"/><circle cx="90" cy="155" r="4"/><circle cx="548" cy="263" r="4"/>
+            <circle cx="471" cy="373" r="4"/><circle cx="210" cy="225" r="4"/><circle cx="642" cy="150" r="4"/>
+          </g>
+          <use href="#satellite" transform="translate(153 183) scale(.55)"/>
+          <use href="#satellite" transform="translate(567 111) scale(.48)"/>
+          <use href="#satellite" transform="translate(555 304) scale(.63)"/>
+          <use href="#satellite" transform="translate(185 316) scale(.43)"/>
+          <g transform="translate(360 226) scale(1.24)">
+            <path d="M-115 0 0-63 115 0 0 63Z" stroke="#3379e9" fill="#143d9f" opacity=".8"/>
+            <path d="M-102 0 0-56 102 0 0 56Z" stroke="#69d5ff"/>
+            <use href="#tile" y="-29"/>
+            <use href="#tile" y="-64"/>
+            <use href="#tile" y="-99"/>
+            <g transform="translate(0 -99) scale(1 .56) rotate(-45)"><use href="#brand" width="58" height="58" x="-29" y="-29"/></g>
+          </g>
+        </svg>
+      <div class="auth-foot"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Job inputs and outputs stay on the execution nodes.</div>
+    </div>
+    <div class="auth-access">
+      <form id="login-form" class="auth-form">
+        <span class="access-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span>
+        <h1>Sign in</h1>
+        <p id="login-subtitle">Enter your operator token or user account credentials.</p>
+        <div class="auth-tabs" role="group" aria-label="Sign-in method">
+          <button type="button" id="auth-tab-token" class="auth-tab active" aria-pressed="true">Operator token</button>
+          <button type="button" id="auth-tab-user" class="auth-tab" aria-pressed="false">User account</button>
+        </div>
+        <div id="login-token-group">
+          <label class="field-label" for="login-token">Operator token</label>
+          <div class="token-input">
+            <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
+            <input id="login-token" type="password" class="input" autocomplete="current-password" spellcheck="false" placeholder="Paste your token" required minlength="16" maxlength="256" aria-describedby="login-error">
+            <button type="button" id="show-token" class="btn-icon" aria-label="Show token" title="Show token"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+          </div>
+        </div>
+        <div id="login-user-group" class="hidden">
+          <label class="field-label" for="login-username">Username</label>
+          <div class="token-input login-user-field">
+            <svg class="icon" aria-hidden="true"><use href="#i-user"/></svg>
+            <input id="login-username" type="text" class="input" autocomplete="username" spellcheck="false" autocapitalize="off" placeholder="alice" maxlength="64" disabled aria-describedby="login-error">
+          </div>
+          <label class="field-label" for="login-password">Password</label>
+          <div class="token-input">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+            <input id="login-password" type="password" class="input" autocomplete="current-password" spellcheck="false" placeholder="Enter your password" maxlength="128" disabled aria-describedby="login-error">
+            <button type="button" id="show-password" class="btn-icon" aria-label="Show password" title="Show password"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+          </div>
+        </div>
+        <div id="login-error" role="alert" class="inline-error hidden"></div>
+        <button type="submit" class="btn btn-primary" id="login-submit"><span>Sign in</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+        <details class="auth-help">
+          <summary><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg>Where do I find my credentials? <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+          <p>Administrators can create named accounts and roles under Users &amp; roles. Use the operator token provided by your server setup for initial sign-in.</p>
+        </details>
+      </form>
+    </div>
+  </main>
+
+  <div id="app-shell" class="app-shell hidden">
+    <a href="#view-title" class="skip-link">Skip to main content</a>
+    <aside class="sidebar" id="sidebar" aria-label="Control Center">
+      <div class="sidebar-header">
+        <div class="wordmark"><svg class="brand-logo" aria-hidden="true"><use href="#brand"/></svg><span>PipeCraft</span></div>
+        <button id="nav-close" class="btn-icon" aria-label="Close navigation"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <nav class="nav" aria-label="Main navigation">
+        <div class="nav-label">Workspace</div>
+        <button class="nav-item" data-view="overview" title="Overview">
+            <svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg><span class="nav-text">Overview</span>
+          </button>
+        <button class="nav-item" data-view="jobs" title="Jobs">
+            <svg class="icon" aria-hidden="true"><use href="#i-box"/></svg><span class="nav-text">Jobs</span><span class="nav-pill" id="nav-jobs-badge">–</span>
+          </button>
+        <button class="nav-item" data-view="artifacts" title="Releases">
+            <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg><span class="nav-text">Releases</span><span class="nav-pill" id="nav-artifacts-badge">–</span>
+          </button>
+        <button class="nav-item" data-view="runs" title="Runs">
+            <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="nav-text">Runs</span><span class="nav-pill" id="nav-runs-badge">–</span>
+          </button>
+        <button class="nav-item" data-view="schedules" title="Schedules">
+            <svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg><span class="nav-text">Schedules</span><span class="nav-pill" id="nav-schedules-badge">–</span>
+          </button>
+        <div class="nav-label">Operations</div>
+        <button class="nav-item" data-view="agents" title="Agents">
+            <svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span class="nav-text">Agents</span><span class="nav-pill" id="nav-agents-badge">–</span>
+          </button>
+        <button class="nav-item" data-view="events" title="Audit events">
+            <svg class="icon" aria-hidden="true"><use href="#i-events"/></svg><span class="nav-text">Audit events</span>
+          </button>
+        <div class="nav-label" id="nav-admin-label">Administration</div>
+        <button class="nav-item" data-view="users" title="Users &amp; roles">
+            <svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="nav-text">Users &amp; roles</span><span class="nav-pill" id="nav-users-badge">–</span>
+          </button>
+        <button class="nav-item" data-view="config" title="Studio config">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span class="nav-text">Studio config</span>
+          </button>
+        <button class="nav-item" data-view="logging" title="Database logging">
+            <svg class="icon" aria-hidden="true"><use href="#i-database"/></svg><span class="nav-text">Database logging</span>
+          </button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="plane-meta">
+          <div class="plane-title"><svg class="icon" aria-hidden="true"><use href="#i-cpu"/></svg>Runtime policy</div>
+          <dl>
+            <div><dt>Runtime</dt><dd>csv-v1</dd></div>
+            <div><dt>Lease</dt><dd id="meta-lease">–</dd></div>
+            <div><dt>Max attempts</dt><dd id="meta-policy">–</dd></div>
+          </dl>
+        </div>
+        <div class="account">
+          <span class="avatar"><svg class="icon" aria-hidden="true"><use href="#i-user"/></svg></span>
+          <div><span id="account-name">Operator</span><small id="auth-mode"></small></div>
+          <button id="logout-btn" class="btn-icon" title="Sign out" aria-label="Sign out"><svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg></button>
+        </div>
+      </div>
+    </aside>
+    <div class="nav-shade" id="nav-shade"></div>
+
+    <div id="main-area" class="main-area">
+      <header class="topbar">
+        <div class="breadcrumb">
+          <button id="nav-toggle" class="btn-icon" aria-controls="sidebar" aria-label="Toggle navigation" aria-expanded="true"><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg></button>
+          <span class="parent-crumb">Control Center</span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg>
+          <span id="current-view">Overview</span>
+        </div>
+        <div class="sync-tools">
+          <span id="last-sync" class="sync-label">Syncing…</span>
+          <label class="live-control" id="live-control" title="Auto-refresh every 3 seconds">
+            <input class="sr-only" type="checkbox" role="switch" id="auto-refresh" aria-label="Auto-refresh every 3 seconds" checked>
+            <span class="live-dot" id="live-dot"></span><span id="live-label">Live</span>
+            <span class="switch-track"></span>
+          </label>
+          <button id="refresh-btn" class="btn-icon" aria-label="Refresh data" title="Refresh data"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+        </div>
+      </header>
+      <main class="content">
+        <div class="page-heading">
+          <div>
+            <h1 id="view-title" tabindex="-1">Operations overview</h1>
+            <p id="view-subtitle" class="topbar-sub"></p>
+          </div>
+          <button id="quick-enqueue-btn" class="btn btn-primary"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Enqueue run</button>
+        </div>
+        <div id="sync-error" role="alert" class="sync-error hidden"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span></span><button class="btn btn-secondary btn-xs" id="retry-sync">Retry</button></div>
+        <div id="loading-view" role="status" class="loading-view hidden">Loading data…</div>
+        <!-- OVERVIEW VIEW -->
+        <section id="view-overview" class="view" aria-label="Overview">
+          <div class="kpi-grid" id="kpi-grid"></div>
+          <div class="overview-grid">
+            <section class="panel pool-panel">
+              <div class="panel-header">
+                <h2>Worker pools <span class="counter" id="pool-count"></span></h2>
+                <button class="btn btn-secondary btn-xs" data-open-modal="enroll"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Enroll agent</button>
+              </div>
+              <div id="pool-controls" hidden>
+                <input id="pool-search" type="search" class="input input-sm" aria-label="Search by pool, scope or agent" placeholder="Find a pool or agent">
+                <span role="status" id="pool-range"></span>
+                <div class="pool-pager">
+                  <button id="pool-previous" class="btn btn-secondary btn-xs" aria-label="Previous pools">Previous</button>
+                  <button id="pool-next" class="btn btn-secondary btn-xs" aria-label="Next pools">Next</button>
+                </div>
+              </div>
+              <div id="pools-grid" class="pools-grid"></div>
+            </section>
+            <section class="panel distribution-panel">
+              <div class="panel-header">
+                <h2>Run distribution</h2>
+                <span class="panel-period">All time</span>
+              </div>
+              <div id="state-chart" class="state-chart"></div>
+            </section>
+            <section class="panel recent-panel">
+              <div class="panel-header">
+                <h2>Recent runs</h2>
+                <button class="btn btn-link btn-sm" data-goto-view="runs">View all runs <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+              </div>
+              <div class="table-wrap">
+                <table class="table recent-runs" aria-label="Recent runs" role="table">
+                  <thead>
+                    <tr><th scope="col">Run ID</th><th scope="col">Status</th><th scope="col">Agent</th><th scope="col">Due (UTC)</th></tr>
+                  </thead>
+                  <tbody id="overview-runs-body"></tbody>
+                </table>
+              </div>
+            </section>
+            <section class="panel activity-panel">
+              <div class="panel-header">
+                <h2>Audit activity <span class="panel-period">(UTC)</span></h2>
+                <button class="btn btn-link btn-sm" data-goto-view="events">View all <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+              </div>
+              <ol id="overview-events" class="activity-feed"></ol>
+            </section>
+          </div>
+        </section>
+
+        <!-- JOBS VIEW -->
+        <section id="view-jobs" class="view records-view hidden" aria-label="Jobs">
+          <div class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search jobs by name, ID, scope or digest</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="jobs-search" type="search" class="input input-sm" placeholder="Search jobs, scopes or digests">
+              </label>
+              <button type="button" class="btn btn-primary btn-sm records-action" data-open-modal="job">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Register job
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Registered jobs">
+                <thead>
+                  <tr>
+                    <th scope="col">Job</th>
+                    <th scope="col">Default scope</th>
+                    <th scope="col">Target</th>
+                    <th scope="col">Release digest</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="jobs-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ARTIFACTS VIEW -->
+        <section id="view-artifacts" class="view records-view hidden" aria-label="Releases">
+          <div class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search artifacts by name, digest, runtime or binding</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="artifacts-search" type="search" class="input input-sm" placeholder="Search releases, digests, runtimes or bindings">
+              </label>
+              <button type="button" id="artifacts-expand-all" class="btn btn-secondary btn-sm records-action hidden">Expand all</button>
+            </div>
+            <div class="table-wrap" id="artifacts-table-wrap">
+              <table class="table records" role="table" aria-label="Release catalog">
+                <thead>
+                  <tr>
+                    <th scope="col">Release &amp; digest</th>
+                    <th scope="col">Runtime</th>
+                    <th scope="col">Scope / bindings</th>
+                    <th scope="col">Approval</th>
+                    <th scope="col">Created (UTC)</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="artifacts-table-body"></tbody>
+              </table>
+            </div>
+            <div id="artifacts-tree" class="artifact-tree hidden" aria-label="Project artifact folders"></div>
+          </div>
+        </section>
+
+        <!-- RUNS VIEW -->
+        <section id="view-runs" class="view records-view hidden" aria-label="Runs">
+          <div class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search runs by ID, job, owner, scope or digest</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="runs-search" type="search" class="input input-sm" placeholder="Search runs, owners or digests">
+              </label>
+              <select id="runs-state-filter" class="input input-sm" aria-label="Filter by run state">
+                <option value="">All states</option>
+                <option value="active">Active runs</option>
+                <option value="queued">Queued</option>
+                <option value="running">Running</option>
+                <option value="committing">Committing</option>
+                <option value="done">Completed</option>
+                <option value="failed">Failed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+              <select id="runs-os-filter" class="input input-sm" aria-label="Filter by target OS">
+                <option value="">All targets</option>
+                <option value="any">Any compatible</option>
+                <option value="windows">Windows</option>
+                <option value="linux">Linux</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Runs">
+                <thead>
+                  <tr>
+                    <th scope="col">Run &amp; release</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Scope &amp; target</th>
+                    <th scope="col">Owner</th>
+                    <th scope="col">Due (UTC) / lease</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="runs-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- SCHEDULES VIEW -->
+        <section id="view-schedules" class="view records-view hidden" aria-label="Schedules">
+          <div class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search schedules by ID, scope or digest</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="schedules-search" type="search" class="input input-sm" placeholder="Search schedules or digests">
+              </label>
+              <select id="schedules-status-filter" class="input input-sm" aria-label="Filter by schedule status">
+                <option value="">All statuses</option>
+                <option value="enabled">Enabled</option>
+                <option value="paused">Paused</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm records-action" data-open-modal="schedule">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Create schedule
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Recurring schedules">
+                <thead>
+                  <tr>
+                    <th scope="col">Schedule &amp; release</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Scope &amp; target</th>
+                    <th scope="col">Interval</th>
+                    <th scope="col">Next due (UTC)</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="schedules-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- AGENTS VIEW -->
+        <section id="view-agents" class="view records-view hidden" aria-label="Agents">
+          <div class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search agents by ID, scope, OS or binding</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="agents-search" type="search" class="input input-sm" placeholder="Search agents, pools or bindings">
+              </label>
+              <select id="agents-health-filter" class="input input-sm" aria-label="Filter by agent health">
+                <option value="">All health states</option>
+                <option value="online">Online</option>
+                <option value="offline">Offline</option>
+                <option value="awaiting">Awaiting poll</option>
+                <option value="draining">Draining</option>
+                <option value="revoked">Revoked</option>
+              </select>
+              <select id="agents-os-filter" class="input input-sm" aria-label="Filter by agent OS">
+                <option value="">All platforms</option>
+                <option value="windows">Windows</option>
+                <option value="linux">Linux</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm records-action" data-open-modal="enroll">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Enroll agent
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Execution agents">
+                <thead>
+                  <tr>
+                    <th scope="col">Agent</th>
+                    <th scope="col">Scope &amp; platform</th>
+                    <th scope="col">Runtime &amp; auth</th>
+                    <th scope="col">Resources</th>
+                    <th scope="col">Dispatch</th>
+                    <th scope="col">Active run</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="agents-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- AUDIT EVENTS VIEW -->
+        <section id="view-events" class="view records-view hidden" aria-label="Audit events">
+          <div class="sub-tabs" role="group" aria-label="Event log views">
+            <button type="button" id="events-tab-audit" class="sub-tab active" aria-pressed="true">Audit events</button>
+            <button type="button" id="events-tab-logs" class="sub-tab" aria-pressed="false">Full activity log</button>
+          </div>
+          <div id="events-audit-panel" class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search audit events by action, run ID, agent or schedule</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="events-search" type="search" class="input input-sm" placeholder="Search events, runs or agents">
+              </label>
+              <select id="events-action-filter" class="input input-sm" aria-label="Filter by event action">
+                <option value="">All actions</option>
+                <option value="enqueued">Enqueued</option>
+                <option value="claimed">Claimed</option>
+                <option value="committing">Committing</option>
+                <option value="done">Done</option>
+                <option value="failed">Failed</option>
+                <option value="cancelled">Cancelled</option>
+                <option value="expired_queued">Expired, queued</option>
+                <option value="expired_failed">Expired, failed</option>
+                <option value="allowed">Allowed</option>
+                <option value="registered">Registered</option>
+                <option value="revoked">Revoked</option>
+                <option value="drain">Drain</option>
+                <option value="undrain">Undrain</option>
+                <option value="weight_updated">Weight updated</option>
+                <option value="pool_policy">Pool policy</option>
+                <option value="job_registered">Job registered</option>
+                <option value="job_deleted">Job deleted</option>
+                <option value="artifact_pushed">Artifact pushed</option>
+                <option value="release_registered">Release registered</option>
+                <option value="release_revoked">Release revoked</option>
+                <option value="ci_allowed">CI allowed</option>
+                <option value="ci_revoked">CI revoked</option>
+                <option value="scheduled">Scheduled</option>
+                <option value="pause">Pause</option>
+                <option value="resume">Resume</option>
+                <option value="user_created">User created</option>
+                <option value="user_updated">User updated</option>
+                <option value="user_deleted">User deleted</option>
+                <option value="user_login">User sign-in</option>
+                <option value="role_created">Role created</option>
+                <option value="role_updated">Role updated</option>
+                <option value="role_deleted">Role deleted</option>
+                <option value="studio_config_updated">Studio config updated</option>
+                <option value="log_config_updated">Log config updated</option>
+                <option value="log_db_migrated">Log DB migrated</option>
+                <option value="logs_purged">Logs purged</option>
+              </select>
+              <button type="button" id="export-events-btn" class="btn btn-secondary btn-sm records-action" title="Export all loaded events, including filtered-out rows" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span id="events-export-label">Export JSON</span>
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Audit events">
+                <thead>
+                  <tr>
+                    <th scope="col">Seq.</th>
+                    <th scope="col">Time (UTC)</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Run ID</th>
+                    <th scope="col">Agent</th>
+                    <th scope="col">Attempt</th>
+                    <th scope="col">Schedule</th>
+                  </tr>
+                </thead>
+                <tbody id="events-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="events-logs-panel" class="panel records-panel hidden">
+            <div id="logs-store-banner" class="logs-store-bar">
+              <div class="logs-store-info">
+                <span class="pill pill-enabled" id="logs-store-pill">Control ledger</span>
+                <span id="logs-store-label" class="record-note mono">Active database</span>
+              </div>
+              <div class="logs-store-actions">
+                <select id="logs-store-filter" class="input input-sm" aria-label="Select log database store">
+                  <option value="active">Active database</option>
+                  <option value="local">Control ledger</option>
+                </select>
+                <button type="button" id="logs-open-config-btn" class="btn btn-secondary btn-xs hidden">
+                  <svg class="icon" aria-hidden="true"><use href="#i-database"/></svg>Configure database logging
+                </button>
+              </div>
+            </div>
+            <div id="logs-fallback-banner" class="config-banner hidden" role="status">
+              <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+              <span>External log database is currently unavailable. Showing fallback logs from local storage.</span>
+            </div>
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search activity logs by action, message, actor, path, run or agent</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="logs-search" type="search" class="input input-sm" placeholder="Search logs, actors, paths, runs or errors">
+              </label>
+              <select id="logs-level-filter" class="input input-sm" aria-label="Filter by log level">
+                <option value="">All levels</option>
+                <option value="info">Info</option>
+                <option value="warn">Warning</option>
+                <option value="error">Error</option>
+              </select>
+              <select id="logs-source-filter" class="input input-sm" aria-label="Filter by log source">
+                <option value="">All sources</option>
+                <option value="control_center">Control Center</option>
+                <option value="control_api">Control API</option>
+                <option value="scheduler">Scheduler</option>
+                <option value="cli">CLI</option>
+                <option value="legacy_events">Legacy events</option>
+              </select>
+              <select id="logs-category-filter" class="input input-sm" aria-label="Filter by log category">
+                <option value="">All categories</option>
+                <option value="auth">Auth</option>
+                <option value="api">API</option>
+                <option value="run">Runs</option>
+                <option value="schedule">Schedules</option>
+                <option value="job">Jobs</option>
+                <option value="artifact">Releases</option>
+                <option value="agent">Agents</option>
+                <option value="pool">Pools</option>
+                <option value="user">Users</option>
+                <option value="role">Roles</option>
+                <option value="config">Studio config</option>
+                <option value="logging">Logging</option>
+                <option value="system">System</option>
+              </select>
+              <button type="button" id="export-logs-btn" class="btn btn-secondary btn-sm records-action" title="Export loaded activity logs as JSON" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span id="logs-export-label">Export JSON</span>
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Full activity logs">
+                <thead>
+                  <tr>
+                    <th scope="col">Time (UTC)</th>
+                    <th scope="col">Level</th>
+                    <th scope="col">Source &amp; category</th>
+                    <th scope="col">Action &amp; message</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">HTTP / target</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- USERS & ROLES VIEW -->
+        <section id="view-users" class="view records-view hidden" aria-label="Users and roles">
+          <div class="sub-tabs" role="group" aria-label="Access management tabs">
+            <button type="button" id="access-tab-users" class="sub-tab active" aria-pressed="true">Users</button>
+            <button type="button" id="access-tab-roles" class="sub-tab" aria-pressed="false">Roles</button>
+          </div>
+          <div id="access-users-panel" class="panel records-panel">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search users by username, name, email, role or scope</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="users-search" type="search" class="input input-sm" placeholder="Search users, emails, roles or scopes">
+              </label>
+              <select id="users-role-filter" class="input input-sm" aria-label="Filter by role">
+                <option value="">All roles</option>
+              </select>
+              <select id="users-status-filter" class="input input-sm" aria-label="Filter by account status">
+                <option value="">All statuses</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm records-action" data-open-modal="user">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Create user
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="User accounts">
+                <thead>
+                  <tr>
+                    <th scope="col">User</th>
+                    <th scope="col">Role</th>
+                    <th scope="col">Default scope</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Last login (UTC)</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="users-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="access-roles-panel" class="panel records-panel hidden">
+            <div class="records-toolbar">
+              <label class="records-query">
+                <span class="sr-only">Search roles by ID, name or permission</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="roles-search" type="search" class="input input-sm" placeholder="Search roles or permissions">
+              </label>
+              <button type="button" class="btn btn-primary btn-sm records-action" data-open-modal="role">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Create role
+              </button>
+            </div>
+            <div class="table-wrap">
+              <table class="table records" role="table" aria-label="Roles">
+                <thead>
+                  <tr>
+                    <th scope="col">Role</th>
+                    <th scope="col">Permissions</th>
+                    <th scope="col">Users</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="roles-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- STUDIO CONFIG VIEW -->
+        <section id="view-config" class="view hidden" aria-label="Studio configuration">
+          <div class="config-header-bar panel">
+            <div class="config-meta">
+              <strong id="cfg-version-label">Shared config · v0</strong>
+              <span id="cfg-updated-label" class="record-note">Not yet saved</span>
+            </div>
+            <div class="config-actions">
+              <button type="button" id="cfg-reload-btn" class="btn btn-secondary btn-sm">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Reload
+              </button>
+              <button type="button" id="cfg-save-btn" class="btn btn-primary btn-sm">
+                Save shared config
+              </button>
+            </div>
+          </div>
+          <div id="cfg-readonly-note" class="config-banner hidden">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+            <span>Your role can pull Studio configuration (read-only). Editing requires <code>studio:sync_write</code>.</span>
+          </div>
+          <div class="config-grid">
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Publish &amp; scope defaults</h2>
+              </div>
+              <div class="config-card-body">
+                <div class="form-grid form-grid-2">
+                  <div>
+                    <label class="field-label" for="cfg-tenant">Tenant</label>
+                    <input id="cfg-tenant" class="input" data-identifier placeholder="demo">
+                  </div>
+                  <div>
+                    <label class="field-label" for="cfg-env">Environment</label>
+                    <input id="cfg-env" class="input" data-identifier placeholder="qa">
+                  </div>
+                  <div>
+                    <label class="field-label" for="cfg-pool">Pool</label>
+                    <input id="cfg-pool" class="input" data-identifier placeholder="default">
+                  </div>
+                  <div>
+                    <label class="field-label" for="cfg-binding">Binding</label>
+                    <input id="cfg-binding" class="input" data-identifier placeholder="v1">
+                  </div>
+                  <div>
+                    <label class="field-label" for="cfg-os">Target OS</label>
+                    <select id="cfg-os" class="input">
+                      <option value="any">Windows or Linux</option>
+                      <option value="windows">Windows x64</option>
+                      <option value="linux">Linux x86-64</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="cfg-ttl">Approval TTL (days)</label>
+                    <input id="cfg-ttl" type="number" min="1" max="365" value="30" class="input mono">
+                  </div>
+                </div>
+                <div class="config-checks">
+                  <label class="reset-option"><input type="checkbox" id="cfg-enqueue"><span>Run immediately after publishing</span></label>
+                  <label class="reset-option"><input type="checkbox" id="cfg-pair-keys"><span>Pair Studio signing keys with local worker</span></label>
+                  <label class="reset-option"><input type="checkbox" id="cfg-bundle-db"><span>Bundle DB connections with artifact (dev registry)</span></label>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Connect PipeCraft Studio</h2>
+              </div>
+              <div class="config-card-body">
+                <p class="field-help">Open <strong>PipeCraft Studio</strong>, click <strong>Sign in</strong> (<code>Ctrl+Shift+L</code>), enter this server URL and sign in with your user account or operator token to sync these defaults.</p>
+                <div class="config-url-box">
+                  <input id="cfg-console-url" class="input mono" readonly aria-label="Control Center URL">
+                  <button type="button" id="cfg-copy-url" class="btn btn-secondary btn-sm">
+                    <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy URL
+                  </button>
+                </div>
+                <p id="cfg-private-note" class="field-help hidden">Keep contexts and database profiles in the customer network. Configure bindings directly on the assigned worker.</p>
+                <p id="cfg-local-note" class="field-help">Database passwords and DPAPI tokens are never stored in synced configuration. Use <code>password_env</code> for shared credentials or keep passwords locally in Studio.</p>
+              </div>
+            </section>
+
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Shared contexts</h2>
+                <button type="button" id="cfg-add-context" class="btn btn-secondary btn-xs">
+                  <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add context
+                </button>
+              </div>
+              <div class="config-card-body">
+                <div id="cfg-contexts-list" class="config-item-list"></div>
+              </div>
+            </section>
+
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Shared DB profiles</h2>
+                <button type="button" id="cfg-add-conn" class="btn btn-secondary btn-xs">
+                  <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add profile
+                </button>
+              </div>
+              <div class="config-card-body">
+                <div id="cfg-connections-list" class="config-item-list"></div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- DATABASE LOGGING VIEW -->
+        <section id="view-logging" class="view hidden" aria-label="Database logging">
+          <div class="config-header-bar panel">
+            <div class="config-meta">
+              <div class="log-title-line">
+                <strong id="log-version-label">Database logging · v0</strong>
+                <span class="pill pill-enabled" id="log-active-pill">Control ledger</span>
+              </div>
+              <span id="log-updated-label" class="record-note">Using built-in local default</span>
+            </div>
+            <div class="config-actions">
+              <button type="button" id="log-test-btn" class="btn btn-secondary btn-sm">
+                Test connection
+              </button>
+              <button type="button" id="log-migrate-btn" class="btn btn-secondary btn-sm">
+                Migrate local logs
+              </button>
+              <button type="button" id="log-reload-btn" class="btn btn-secondary btn-sm">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Reload
+              </button>
+              <button type="button" id="log-save-btn" class="btn btn-primary btn-sm">
+                Save logging config
+              </button>
+            </div>
+          </div>
+
+          <div id="log-status-banner" class="config-banner hidden" role="status">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+            <span id="log-status-banner-text"></span>
+          </div>
+
+          <div class="config-grid">
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Log capture scope</h2>
+              </div>
+              <div class="config-card-body">
+                <div class="config-checks">
+                  <label class="reset-option">
+                    <input type="checkbox" id="log-enabled" checked>
+                    <span><strong>Enable database logging</strong></span>
+                  </label>
+                  <label class="reset-option">
+                    <input type="checkbox" id="log-everything" checked>
+                    <span><strong>Log everything to database</strong> — capture auth, operations, API requests, agent traffic, and errors</span>
+                  </label>
+                </div>
+                <div class="log-cat-grid">
+                  <label class="reset-option"><input type="checkbox" id="log-cat-auth" checked><span>Authentication &amp; access denials</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-cat-ops" checked><span>Runs, jobs, schedules &amp; admin actions</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-cat-api" checked><span>Control Center API requests</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-cat-agent" checked><span>Agent polling &amp; control API traffic</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-cat-errors" checked><span>Errors &amp; warnings</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-cat-polls"><span>Verbose idle read/claim polls</span></label>
+                </div>
+                <div class="log-retention-row">
+                  <div class="log-retention-field">
+                    <label class="field-label" for="log-retention-days">Retention (days, 0 = keep forever)</label>
+                    <input id="log-retention-days" type="number" min="0" max="3650" step="1" value="90" class="input mono">
+                  </div>
+                  <button type="button" id="log-purge-btn" class="btn btn-secondary btn-sm">
+                    <svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Purge expired logs
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel config-card">
+              <div class="panel-header">
+                <h2>Storage database backend</h2>
+                <span class="pill pill-enabled" id="log-driver-badge">Ready</span>
+              </div>
+              <div class="config-card-body">
+                <div>
+                  <label class="field-label" for="log-backend">Database engine</label>
+                  <select id="log-backend" class="input">
+                    <option value="sqlite">Control ledger or custom SQLite file</option>
+                    <option value="postgresql">PostgreSQL</option>
+                    <option value="mysql">MySQL / MariaDB</option>
+                    <option value="sqlserver">SQL Server (ODBC)</option>
+                  </select>
+                  <p id="log-driver-hint" class="field-help">Built into Python (sqlite3).</p>
+                </div>
+
+                <div id="log-sqlite-fields">
+                  <label class="field-label" for="log-sqlite-path">Custom SQLite file path <span>(optional)</span></label>
+                  <input id="log-sqlite-path" class="input mono" maxlength="512" placeholder="Leave blank to use the control ledger">
+                </div>
+
+                <div id="log-ext-fields" class="hidden">
+                  <div class="form-grid form-grid-2">
+                    <div>
+                      <label class="field-label" for="log-host">Host</label>
+                      <input id="log-host" class="input" maxlength="255" placeholder="localhost or db.internal">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-port">Port</label>
+                      <input id="log-port" type="number" min="1" max="65535" step="1" value="5432" class="input mono">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-database">Database name</label>
+                      <input id="log-database" class="input" maxlength="128" placeholder="pipecraft_logs">
+                    </div>
+                    <div id="log-schema-wrap">
+                      <label class="field-label" for="log-schema">Schema</label>
+                      <input id="log-schema" class="input mono" maxlength="63" placeholder="public">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-username">Username</label>
+                      <input id="log-username" class="input" maxlength="128" placeholder="pipecraft_logger">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-password">Password <span id="log-pw-status">(optional)</span></label>
+                      <input id="log-password" type="password" class="input" autocomplete="new-password" maxlength="512" placeholder="Enter password to set/update">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-password-env">Password env var <span>(optional)</span></label>
+                      <input id="log-password-env" class="input mono" maxlength="128" placeholder="PIPE_LOG_DB_PASSWORD">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-ssl-mode">TLS / SSL mode</label>
+                      <select id="log-ssl-mode" class="input">
+                        <option value="prefer">Prefer TLS</option>
+                        <option value="require">Require TLS</option>
+                        <option value="verify-full">Verify full certificate</option>
+                        <option value="disable">Disable TLS</option>
+                      </select>
+                    </div>
+                    <div id="log-odbc-driver-wrap" class="hidden">
+                      <label class="field-label" for="log-odbc-driver">ODBC driver</label>
+                      <input id="log-odbc-driver" class="input" maxlength="128" value="ODBC Driver 18 for SQL Server">
+                    </div>
+                    <div>
+                      <label class="field-label" for="log-timeout">Connect timeout (s)</label>
+                      <input id="log-timeout" type="number" min="1" max="60" step="1" value="5" class="input mono">
+                    </div>
+                  </div>
+                  <label class="reset-option hidden" id="log-clear-password-wrap">
+                    <input type="checkbox" id="log-clear-password">
+                    <span>Clear stored database password on save</span>
+                  </label>
+                </div>
+
+                <div>
+                  <label class="field-label" for="log-table">Log table name</label>
+                  <input id="log-table" class="input mono" maxlength="63" value="activity_logs" placeholder="activity_logs">
+                </div>
+
+                <div class="config-checks">
+                  <label class="reset-option"><input type="checkbox" id="log-auto-create" checked><span>Auto-create log table and indexes if missing</span></label>
+                  <label class="reset-option"><input type="checkbox" id="log-fallback" checked><span>Use the control ledger if the external database is unavailable</span></label>
+                  <label class="reset-option" id="log-migrate-on-save-wrap"><input type="checkbox" id="log-migrate-on-save"><span>Migrate existing local logs when saving</span></label>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel config-card config-card-wide">
+              <div class="panel-header">
+                <h2>Active storage &amp; diagnostics</h2>
+                <button type="button" id="log-goto-logs-btn" class="btn btn-secondary btn-xs">
+                  Open full activity log <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+                </button>
+              </div>
+              <div class="config-card-body">
+                <dl class="log-status-grid">
+                  <div><dt>Active target</dt><dd id="log-diag-target" class="mono">–</dd></div>
+                  <div><dt>Health</dt><dd id="log-diag-health">–</dd></div>
+                  <div><dt>Active log rows</dt><dd id="log-diag-active-count" class="mono">–</dd></div>
+                  <div><dt>Control ledger rows</dt><dd id="log-diag-local-count" class="mono">–</dd></div>
+                  <div><dt>Fallback writes</dt><dd id="log-diag-fallback-count" class="mono">0</dd></div>
+                  <div><dt>Last write (UTC)</dt><dd id="log-diag-last-write" class="mono">–</dd></div>
+                  <div class="log-diag-wide"><dt>Last error</dt><dd id="log-diag-last-error" class="mono">None</dd></div>
+                </dl>
+              </div>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Run inspector -->
+  <dialog id="run-drawer-backdrop" class="drawer-backdrop hidden" aria-labelledby="drawer-title drawer-run-id">
+    <div class="drawer">
+      <header class="drawer-header">
+        <div class="drawer-heading">
+          <h2 id="drawer-title">Run details</h2>
+          <span id="drawer-run-state"></span>
+          <button id="drawer-close" class="btn-icon" type="button" data-close-modal aria-label="Close run details"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+        </div>
+        <p id="drawer-run-id" class="mono"></p>
+        <div class="drawer-tools">
+          <span id="drawer-time" role="status"></span>
+          <button id="drawer-refresh" class="btn btn-link btn-sm" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg> Refresh</button>
+        </div>
+      </header>
+      <div id="drawer-body" class="drawer-body" tabindex="0" role="region" aria-label="Execution details and audit trail"></div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-enqueue" class="modal-backdrop hidden" aria-labelledby="enqueue-title" aria-describedby="enqueue-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></span>
+        <div>
+          <h2 id="enqueue-title">Enqueue run</h2>
+          <p id="enqueue-hint">Run a registered job or specify a release digest.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="enqueue-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="enqueue-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div>
+            <label class="field-label" for="enq-job">Job</label>
+            <select id="enq-job" class="input">
+              <option value="">Custom release digest…</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="enq-digest">Release digest <span>· SHA-256</span></label>
+            <input id="enq-digest" class="input mono" required spellcheck="false" autocapitalize="off" placeholder="64 lowercase hex characters" pattern="[a-f0-9]{64}" title="Use the 64 lowercase hex characters returned by pack.">
+          </div>
+          <div>
+            <label class="field-label" for="enq-run-id">Run ID</label>
+            <input id="enq-run-id" class="input mono" required data-identifier placeholder="orders-20261226-01" aria-describedby="enq-id-help">
+            <p class="field-help" id="enq-id-help">Use a unique ID for each new run.</p>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="enq-os">Target OS</label>
+              <select id="enq-os" class="input">
+                <option value="any">Windows or Linux</option>
+                <option value="windows">Windows x64</option>
+                <option value="linux">Linux x86-64</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="enq-due">Due time <span>(optional)</span></label>
+              <input id="enq-due" type="number" min="0" max="253402300799" class="input mono" placeholder="Immediately" aria-describedby="enq-time">
+              <p id="enq-time" class="field-help">UTC Unix seconds</p>
+            </div>
+          </div>
+          <div class="form-grid form-grid-4">
+            <div>
+              <label class="field-label" for="enq-tenant">Tenant</label>
+              <input id="enq-tenant" class="input" value="demo" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="enq-env">Environment</label>
+              <input id="enq-env" class="input" value="qa" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="enq-pool">Pool</label>
+              <input id="enq-pool" class="input" value="default" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="enq-binding">Binding</label>
+              <input id="enq-binding" class="input" value="v1" data-identifier required>
+            </div>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Enqueue run</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-schedule" class="modal-backdrop hidden" aria-labelledby="schedule-title" aria-describedby="schedule-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg></span>
+        <div>
+          <h2 id="schedule-title">Create schedule</h2>
+          <p id="schedule-hint">Repeat a job at a fixed interval, starting at the first due time.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="schedule-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="schedule-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div>
+            <label class="field-label" for="sch-job">Job</label>
+            <select id="sch-job" class="input">
+              <option value="">Custom release digest…</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="sch-digest">Release digest <span>· SHA-256</span></label>
+            <input id="sch-digest" class="input mono" required spellcheck="false" autocapitalize="off" placeholder="64 lowercase hex characters" pattern="[a-f0-9]{64}" title="Use the 64 lowercase hex characters returned by pack.">
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="sch-id">Schedule ID</label>
+              <input id="sch-id" class="input mono" required data-identifier placeholder="hourly-orders">
+            </div>
+            <div>
+              <label class="field-label" for="sch-os">Target OS</label>
+              <select id="sch-os" class="input">
+                <option value="any">Windows or Linux</option>
+                <option value="windows">Windows x64</option>
+                <option value="linux">Linux x86-64</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="sch-every">Repeat every <span>(seconds)</span></label>
+              <input id="sch-every" type="number" min="1" max="253402300799" value="3600" class="input mono" required aria-describedby="sch-interval">
+              <p class="field-help" id="sch-interval">Every 1h</p>
+            </div>
+            <div>
+              <label class="field-label" for="sch-due">First run <span>(optional)</span></label>
+              <input id="sch-due" type="number" min="0" max="253402300799" class="input mono" placeholder="Immediately" aria-describedby="sch-time sch-backlog">
+              <p id="sch-time" class="field-help">UTC Unix seconds</p>
+              <p id="sch-backlog" class="field-proviso" role="status" hidden></p>
+            </div>
+          </div>
+          <div class="form-grid form-grid-4">
+            <div>
+              <label class="field-label" for="sch-tenant">Tenant</label>
+              <input id="sch-tenant" class="input" value="demo" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="sch-env">Environment</label>
+              <input id="sch-env" class="input" value="qa" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="sch-pool">Pool</label>
+              <input id="sch-pool" class="input" value="default" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="sch-binding">Binding</label>
+              <input id="sch-binding" class="input" value="v1" data-identifier required>
+            </div>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Create schedule</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-enroll" class="modal-backdrop hidden" aria-labelledby="enroll-title" aria-describedby="enroll-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg></span>
+        <div>
+          <h2 id="enroll-title">Enroll agent</h2>
+          <p id="enroll-hint">Authorize a Windows or Linux worker for one pool.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="enroll-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="enroll-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="ag-id">Agent ID</label>
+              <input id="ag-id" class="input mono" required data-identifier placeholder="win-prod-01">
+            </div>
+            <div>
+              <label class="field-label" for="ag-auth">Authentication</label>
+              <select id="ag-auth" class="input">
+                <option value="cert">mTLS certificate</option>
+                <option value="token" id="ag-auth-token-opt">Loopback token (dev)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid form-grid-3">
+            <div>
+              <label class="field-label" for="ag-tenant">Tenant</label>
+              <input id="ag-tenant" class="input" value="demo" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="ag-env">Environment</label>
+              <input id="ag-env" class="input" value="qa" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="ag-pool">Pool</label>
+              <input id="ag-pool" class="input" value="default" data-identifier required>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="ag-volume">Volume ID <span id="volume-optional">(optional)</span></label>
+            <input id="ag-volume" class="input mono" spellcheck="false" placeholder="32 lowercase hex characters" pattern="[a-f0-9]{32}" title="Enter the 32 lowercase hex characters in volume.id." aria-describedby="volume-hint">
+            <p class="field-help" id="volume-hint">Use volume.id or leave blank to pin on first registration.</p>
+          </div>
+          <div id="ag-cert-group">
+            <label class="field-label" for="ag-cert-pem">Public leaf certificate <span>· PEM</span></label>
+            <textarea id="ag-cert-pem" class="input mono" spellcheck="false" rows="3" maxlength="32768" aria-describedby="cert-hint" placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----" required></textarea>
+            <p class="field-help" id="cert-hint">Use one public certificate. Never paste a private key.</p>
+          </div>
+          <div id="ag-token-group" class="hidden">
+            <label class="field-label" for="ag-token">Development token</label>
+            <input id="ag-token" type="password" class="input mono" autocomplete="new-password" pattern="[!-~]{16,256}" title="Enter 16 to 256 visible ASCII characters." aria-describedby="token-hint" disabled>
+            <p class="field-help" id="token-hint">16–256 visible ASCII characters. Use only on 127.0.0.1.</p>
+          </div>
+          <details id="install-preview" class="install-hint">
+            <summary>Installation commands</summary>
+            <p id="install-guidance" class="field-help">From the extracted release, replace the example HTTPS endpoint and check binding v1 before installing.</p>
+            <pre id="install-snippet" class="mono"></pre>
+          </details>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Enroll agent</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-job" class="modal-backdrop hidden" aria-labelledby="job-title" aria-describedby="job-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg></span>
+        <div>
+          <h2 id="job-title">Register job</h2>
+          <p id="job-hint">Save a signed release and its default execution settings.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="job-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="job-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="job-id">Job ID</label>
+              <input id="job-id" class="input mono" required data-identifier placeholder="order-settlement" aria-describedby="job-id-hint">
+              <p id="job-id-hint" class="field-help">An existing ID updates that job.</p>
+            </div>
+            <div>
+              <label class="field-label" for="job-name">Display name</label>
+              <input id="job-name" class="input" required placeholder="Order settlement" maxlength="120">
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="job-digest">Release digest <span>· SHA-256</span></label>
+            <input id="job-digest" class="input mono" required spellcheck="false" autocapitalize="off" placeholder="64 lowercase hex characters" pattern="[a-f0-9]{64}" title="Use the 64 lowercase hex characters returned by pack.">
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="job-os">Default target OS</label>
+              <select id="job-os" class="input">
+                <option value="any">Windows or Linux</option>
+                <option value="windows">Windows x64</option>
+                <option value="linux">Linux x86-64</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="job-desc">Description <span>(optional)</span></label>
+              <input id="job-desc" class="input" maxlength="400" placeholder="What this pipeline does">
+            </div>
+          </div>
+          <div class="form-grid form-grid-4">
+            <div>
+              <label class="field-label" for="job-tenant">Tenant</label>
+              <input id="job-tenant" class="input" value="demo" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="job-env">Environment</label>
+              <input id="job-env" class="input" value="qa" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="job-pool">Pool</label>
+              <input id="job-pool" class="input" value="default" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="job-binding">Binding</label>
+              <input id="job-binding" class="input" value="v1" data-identifier required>
+            </div>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Save job</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-pool-lb" class="modal-backdrop hidden" aria-labelledby="pool-lb-title" aria-describedby="pool-lb-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></span>
+        <div>
+          <h2 id="pool-lb-title">Load balancing</h2>
+          <p id="pool-lb-hint">Set the dispatch policy for this worker pool.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="pool-lb-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="pool-lb-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid form-grid-3">
+            <div>
+              <label class="field-label" for="lb-tenant">Tenant</label>
+              <input id="lb-tenant" class="input" readonly>
+            </div>
+            <div>
+              <label class="field-label" for="lb-env">Environment</label>
+              <input id="lb-env" class="input" readonly>
+            </div>
+            <div>
+              <label class="field-label" for="lb-pool">Pool</label>
+              <input id="lb-pool" class="input" readonly>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="lb-strategy">Dispatch strategy</label>
+            <select id="lb-strategy" class="input" aria-describedby="lb-explanation">
+              <option value="least_loaded">Least loaded</option>
+              <option value="round_robin">Round robin</option>
+              <option value="weighted">Weighted</option>
+              <option value="fifo">First in, first out (FIFO)</option>
+            </select>
+            <p id="lb-explanation" class="field-help" aria-live="polite"></p>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="lb-grace">Failover grace period</label>
+              <input id="lb-grace" type="number" min="0" max="300" value="5" class="input mono" required aria-describedby="grace-hint">
+              <p class="field-help" id="grace-hint">0–300 seconds</p>
+            </div>
+            <div>
+              <label class="field-label" for="lb-online">Heartbeat window</label>
+              <input id="lb-online" type="number" min="5" max="600" value="30" class="input mono" required aria-describedby="online-hint">
+              <p class="field-help" id="online-hint">5–600 seconds</p>
+            </div>
+          </div>
+          <label class="reset-option">
+            <input type="checkbox" id="lb-reset">
+            <span>Reset dispatch counters for every worker in this pool</span>
+          </label>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Save policy</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-user" class="modal-backdrop hidden" aria-labelledby="user-modal-title" aria-describedby="user-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg></span>
+        <div>
+          <h2 id="user-modal-title">Create user</h2>
+          <p id="user-modal-hint">Create a named Control Center &amp; Studio account.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="user-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="user-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="usr-username">Username</label>
+              <input id="usr-username" class="input mono" required data-identifier placeholder="alice">
+            </div>
+            <div>
+              <label class="field-label" for="usr-display">Display name</label>
+              <input id="usr-display" class="input" maxlength="120" placeholder="Alice Rivera">
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="usr-email">Email <span>(optional)</span></label>
+              <input id="usr-email" type="email" class="input" maxlength="160" placeholder="alice@example.com">
+            </div>
+            <div>
+              <label class="field-label" for="usr-role">Role</label>
+              <select id="usr-role" class="input" required></select>
+            </div>
+          </div>
+          <div id="usr-password-group">
+            <label class="field-label" for="usr-password">Initial password</label>
+            <input id="usr-password" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters" required>
+            <p class="field-help">Stored hashed with PBKDF2-SHA256. Never returned by the API.</p>
+          </div>
+          <div class="form-grid form-grid-4">
+            <div>
+              <label class="field-label" for="usr-tenant">Tenant</label>
+              <input id="usr-tenant" class="input" value="demo" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="usr-env">Environment</label>
+              <input id="usr-env" class="input" value="qa" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="usr-pool">Pool</label>
+              <input id="usr-pool" class="input" value="default" data-identifier required>
+            </div>
+            <div>
+              <label class="field-label" for="usr-binding">Binding</label>
+              <input id="usr-binding" class="input" value="v1" data-identifier required>
+            </div>
+          </div>
+          <label class="reset-option">
+            <input type="checkbox" id="usr-enabled" checked>
+            <span>Account enabled (can sign in to Control Center and Studio)</span>
+          </label>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="user-submit-btn">Create user</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-user-password" class="modal-backdrop hidden" aria-labelledby="pw-modal-title" aria-describedby="pw-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg></span>
+        <div>
+          <h2 id="pw-modal-title">Reset password</h2>
+          <p id="pw-modal-hint">All active web sessions and Studio tokens for this user will be revoked.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="user-password-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="user-password-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div>
+            <label class="field-label" for="pw-username">Username</label>
+            <input id="pw-username" class="input mono" readonly>
+          </div>
+          <div>
+            <label class="field-label" for="pw-new">New password</label>
+            <input id="pw-new" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" required>
+          </div>
+          <div>
+            <label class="field-label" for="pw-confirm">Confirm password</label>
+            <input id="pw-confirm" type="password" class="input" autocomplete="new-password" minlength="8" maxlength="128" required>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Update password</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-role" class="modal-backdrop hidden" aria-labelledby="role-modal-title" aria-describedby="role-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
+        <div>
+          <h2 id="role-modal-title">Create role</h2>
+          <p id="role-modal-hint">Define a custom permission set for Control Center and Studio users.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="role-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="role-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="role-id">Role ID</label>
+              <input id="role-id" class="input mono" required data-identifier placeholder="data-steward">
+            </div>
+            <div>
+              <label class="field-label" for="role-name">Display name</label>
+              <input id="role-name" class="input" required maxlength="80" placeholder="Data Steward">
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="role-desc">Description <span>(optional)</span></label>
+            <input id="role-desc" class="input" maxlength="300" placeholder="What members of this role can do">
+          </div>
+          <div>
+            <span class="field-label">Permissions</span>
+            <div id="role-perms-grid" class="perm-grid"></div>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="role-submit-btn">Save role</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-cfg-context" class="modal-backdrop hidden" aria-labelledby="ctx-modal-title" aria-describedby="ctx-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></span>
+        <div>
+          <h2 id="ctx-modal-title">Shared context</h2>
+          <p id="ctx-modal-hint">Reusable name=value variables synced to Workspace\Contexts in Studio.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="cfg-context-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="cfg-context-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div>
+            <label class="field-label" for="ctx-name">Context name</label>
+            <input id="ctx-name" class="input mono" required maxlength="64" placeholder="qa-defaults">
+          </div>
+          <div>
+            <label class="field-label" for="ctx-body">Entries <span>(name=value per line)</span></label>
+            <textarea id="ctx-body" class="input mono" rows="6" maxlength="65536" placeholder="env=qa&#10;region=apac"></textarea>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Apply to draft</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-cfg-conn" class="modal-backdrop hidden" aria-labelledby="conn-modal-title" aria-describedby="conn-modal-hint">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-database"/></svg></span>
+        <div>
+          <h2 id="conn-modal-title">Shared DB profile</h2>
+          <p id="conn-modal-hint">Sync non-secret connection metadata. Passwords stay local or in env vars.</p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close dialog"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="cfg-conn-form" class="modal-form" autocomplete="off">
+        <div class="modal-scroll">
+          <div id="cfg-conn-error" class="inline-error hidden" role="alert" tabindex="-1"></div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="conn-name">Profile name</label>
+              <input id="conn-name" class="input mono" required maxlength="64" placeholder="warehouse_pg">
+            </div>
+            <div>
+              <label class="field-label" for="conn-provider">Provider</label>
+              <select id="conn-provider" class="input">
+                <option value="PostgreSQL">PostgreSQL</option>
+                <option value="SQL Server">SQL Server</option>
+                <option value="MySQL">MySQL</option>
+                <option value="ODBC">ODBC</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="conn-host">Host / Server</label>
+              <input id="conn-host" class="input" maxlength="256" placeholder="db.internal">
+            </div>
+            <div>
+              <label class="field-label" for="conn-port">Port</label>
+              <input id="conn-port" class="input mono" maxlength="16" placeholder="5432">
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="conn-db">Database</label>
+              <input id="conn-db" class="input" maxlength="256" placeholder="analytics">
+            </div>
+            <div>
+              <label class="field-label" for="conn-user">Username</label>
+              <input id="conn-user" class="input" maxlength="256" placeholder="etl_reader">
+            </div>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label" for="conn-driver">Driver / DSN <span>(optional)</span></label>
+              <input id="conn-driver" class="input" maxlength="256" placeholder="PostgreSQL Unicode">
+            </div>
+            <div>
+              <label class="field-label" for="conn-pw-env">Password env var <span>(optional)</span></label>
+              <input id="conn-pw-env" class="input mono" maxlength="128" placeholder="PG_WAREHOUSE_PASSWORD">
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="conn-extra">Additional parameters <span>(optional)</span></label>
+            <input id="conn-extra" class="input mono" maxlength="512" placeholder="SslMode=VerifyFull">
+          </div>
+          <div class="config-checks">
+            <label class="reset-option"><input type="checkbox" id="conn-tls" checked><span>Use TLS</span></label>
+            <label class="reset-option"><input type="checkbox" id="conn-integrated"><span>Integrated / trusted auth</span></label>
+          </div>
+        </div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-primary">Apply to draft</button>
+        </footer>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="modal-log-detail" class="modal-backdrop hidden" aria-labelledby="log-detail-title">
+    <div class="modal">
+      <header class="modal-header">
+        <span class="dialog-symbol"><svg class="icon" aria-hidden="true"><use href="#i-events"/></svg></span>
+        <div>
+          <h2 id="log-detail-title">Activity log entry</h2>
+          <p id="log-detail-subtitle" class="mono"></p>
+        </div>
+        <button type="button" class="btn-icon" data-close-modal aria-label="Close log details"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <div class="modal-scroll" id="log-detail-body"></div>
+      <footer class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-close-modal>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="action-prompt" class="action-prompt" aria-labelledby="prompt-title" aria-describedby="prompt-desc">
+    <form method="dialog">
+      <div class="prompt-symbol"></div>
+      <h2 id="prompt-title"></h2>
+      <p id="prompt-desc"></p>
+      <div id="weight-field">
+        <label class="field-label" for="weight-value">Weight (1–100)</label>
+        <input id="weight-value" class="input" type="number" min="1" max="100" step="1" required>
+      </div>
+      <div class="prompt-actions">
+        <button type="button" class="btn btn-secondary" id="prompt-cancel">Go back</button>
+        <button id="prompt-submit" type="submit" class="btn" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

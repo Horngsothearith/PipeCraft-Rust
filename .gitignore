@@ -1,0 +1,39 @@
+# Local Docker worker credentials and input data
+/.env
+/.env.*
+/provision/
+/tls/
+/production/
+*.dsn
+*.pem
+*.key
+*.token
+*.pfx
+*.p12
+
+# Rust build outputs and local binaries
+/target/
+*.exe
+*.pdb
+**/*.rs.bk
+
+# Local Studio runtime workspace (contains signing keys, DB credentials, session locks)
+/Workspace/
+
+# Python caches and local databases
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.db
+*.db-shm
+*.db-wal
+
+# Browser test artifacts and Node dependencies
+tools/agent-control/tests/browser/node_modules/
+tools/agent-control/tests/browser/reports/
+tools/agent-control/tests/browser/qa-*/
+
+# OS / editor files
+.DS_Store
+Thumbs.db

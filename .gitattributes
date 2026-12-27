@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.service text eol=lf
+*.cfg text eol=lf
+crates/pipecraft-agent/fixtures/**/*.csv text eol=crlf
+crates/pipecraft-agent/fixtures/**/*.flow.json -text

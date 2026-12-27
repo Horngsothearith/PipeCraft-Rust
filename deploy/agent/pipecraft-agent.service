@@ -1,0 +1,64 @@
+[Unit]
+Description=PipeCraft enterprise batch agent
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+AssertFileNotEmpty=/var/lib/pipecraft-agent/agent.json
+AssertFileNotEmpty=/var/lib/pipecraft-agent/volume.id
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/ca.pem
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/client.pem
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/release.pub
+AssertFileNotEmpty=/var/lib/pipecraft-agent/trust/approval.pub
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=pipecraft-agent
+Group=pipecraft-agent
+Environment=PIPECRAFT_PRODUCTION=1
+Environment=RAYON_NUM_THREADS=2
+WorkingDirectory=/var/lib/pipecraft-agent
+ExecStart=/opt/pipecraft-agent/pipecraft-agent service --config /var/lib/pipecraft-agent/agent.json
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+TimeoutStartSec=30s
+TimeoutStopSec=90s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Keep sealed/ and output/ on one mount for atomic rename.
+ReadWritePaths=/var/lib/pipecraft-agent
+ReadOnlyPaths=/var/lib/pipecraft-agent/agent.json /var/lib/pipecraft-agent/volume.id
+# registry/ is the worker's verified cache. The upstream registry stays read-only.
+ReadOnlyPaths=/var/lib/pipecraft-agent/trust /var/lib/pipecraft-agent/connections /var/lib/pipecraft-agent/input
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+LimitCORE=0
+LimitNOFILE=1024
+TasksMax=128
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=0
+CPUQuota=200%
+OOMPolicy=kill
+
+[Install]
+WantedBy=multi-user.target
