@@ -973,7 +973,9 @@ def _open_connection(cfg, password, *, ledger_path=None):
         if db_path is None:
             raise RuntimeError("sqlite_path_unavailable")
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=max(5, timeout), isolation_level=None)
+        conn = sqlite3.connect(
+            str(db_path), timeout=max(5, timeout), isolation_level=None, check_same_thread=False
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
